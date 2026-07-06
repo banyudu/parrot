@@ -52,6 +52,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 } else if let audioURL = self.pendingTranscription {
                     self.pendingTranscription = nil
                     self.transcribePendingAudio(audioURL)
+                } else if !self.recorder.isRecording {
+                    self.resetIdleTimer()
                 }
             case .error(let msg):
                 self.statusBar.setStatus("ASR error: \(msg)")
@@ -132,6 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSLog("[Idle] Offloading models after %d min idle", config.idleOffloadMinutes)
         asr.stop()
         polisher.unload()
+        ModelMemory.releaseCachedBuffers(reason: "Idle offload")
         statusBar.setStatus("Standby — models offloaded")
         statusBar.setLoading(false)
     }

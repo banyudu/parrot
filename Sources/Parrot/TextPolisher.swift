@@ -44,6 +44,7 @@ final class TextPolisher {
 
     func unload() {
         container = nil
+        ModelMemory.releaseCachedBuffers(reason: "Polish unload")
         setState(.idle)
     }
 

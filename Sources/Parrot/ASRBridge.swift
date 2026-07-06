@@ -69,6 +69,7 @@ final class ASRBridge {
         cancelStream()
         model = nil
         qwen3Model = nil
+        ModelMemory.releaseCachedBuffers(reason: "ASR stop")
         setState(.idle)
     }
 
