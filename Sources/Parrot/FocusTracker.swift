@@ -3,6 +3,31 @@ import AppKit
 struct FocusTarget {
     let app: NSRunningApplication
     let element: AXUIElement
+
+    func restore() -> Bool {
+        guard !app.isTerminated else {
+            NSLog("[Focus] Cannot restore terminated application")
+            return false
+        }
+
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
+            app.activate()
+            for _ in 0..<10 {
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
+                    break
+                }
+                usleep(20_000)
+            }
+        }
+
+        let result = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        guard result == .success else {
+            NSLog("[Focus] Cannot restore focused element in %@ (error %d)", app.localizedName ?? "?", result.rawValue)
+            return false
+        }
+
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    }
 }
 
 final class FocusTracker {
@@ -29,12 +54,7 @@ final class FocusTracker {
 
     func restore() -> Bool {
         guard let target else { return false }
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier != target.app.processIdentifier {
-            target.app.activate()
-            usleep(50_000)
-        }
-        AXUIElementSetAttributeValue(target.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        return true
+        return target.restore()
     }
 
     func cursorRect() -> CGRect? {

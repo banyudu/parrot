@@ -139,7 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func activateLiveASR() {
         if asr.supportsStreaming && config.streamingEnabled {
             let lang = config.language.isEmpty ? nil : config.language
-            resetTypingState()
+            resetTypingState(clearFocus: false)
 
             asr.startStream(language: lang) { [weak self] confirmed, provisional in
                 self?.handleStreamUpdate(confirmed: confirmed, provisional: provisional)
@@ -181,16 +181,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let lang = self.config.language.isEmpty ? nil : self.config.language
                     self.polisher.polish(trimmed, language: lang) { polished in
                         guard self.sessionGeneration == gen else { return }
-                        self.focusTracker.restore()
                         self.overlay.showDone()
                         let output = self.wrapInVoiceTag(polished, raw: trimmed)
-                        PasteService.paste(output, copyToClipboard: self.config.copyToClipboard)
+                        PasteService.paste(output, copyToClipboard: self.config.copyToClipboard, focusTarget: self.focusTracker.target)
                     }
                 } else {
-                    self.focusTracker.restore()
                     self.overlay.showDone()
                     let output = self.wrapInVoiceTag(trimmed)
-                    PasteService.paste(output, copyToClipboard: self.config.copyToClipboard)
+                    PasteService.paste(output, copyToClipboard: self.config.copyToClipboard, focusTarget: self.focusTracker.target)
                 }
             case .failure:
                 self.overlay.showError()
@@ -252,7 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 isStreaming = false
             } else if asr.supportsStreaming && config.streamingEnabled {
                 let lang = config.language.isEmpty ? nil : config.language
-                resetTypingState()
+                resetTypingState(clearFocus: false)
 
                 asr.startStream(language: lang) { [weak self] confirmed, provisional in
                     self?.handleStreamUpdate(confirmed: confirmed, provisional: provisional)
@@ -283,9 +281,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         confirmedRaw = confirmed
         let desired = buildDisplayText(provisional: provisional)
         if desired != displayedText {
-            focusTracker.restore()
-            PasteService.replaceText(from: displayedText, to: desired)
-            displayedText = desired
+            if PasteService.replaceText(from: displayedText, to: desired, focusTarget: focusTracker.target) {
+                displayedText = desired
+            }
         }
         trySentencePolish()
     }
@@ -323,15 +321,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard self.sessionGeneration == gen else { return }
 
             let oldDisplay = self.displayedText
-            self.polishedPrefix += polished
-            self.lastPolishBoundary = boundary
-
-            let remaining = String(self.confirmedRaw.dropFirst(self.lastPolishBoundary))
-            let newDisplay = self.polishedPrefix + remaining
+            let nextPolishedPrefix = self.polishedPrefix + polished
+            let remaining = String(self.confirmedRaw.dropFirst(boundary))
+            let newDisplay = nextPolishedPrefix + remaining
             if newDisplay != oldDisplay {
-                self.focusTracker.restore()
-                PasteService.replaceText(from: oldDisplay, to: newDisplay)
-                self.displayedText = newDisplay
+                if PasteService.replaceText(from: oldDisplay, to: newDisplay, focusTarget: self.focusTracker.target) {
+                    self.polishedPrefix = nextPolishedPrefix
+                    self.lastPolishBoundary = boundary
+                    self.displayedText = newDisplay
+                } else {
+                    return
+                }
+            } else {
+                self.polishedPrefix = nextPolishedPrefix
+                self.lastPolishBoundary = boundary
             }
 
             self.trySentencePolish()
@@ -369,12 +372,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case .success(let text):
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     self.confirmedRaw = trimmed
-                    self.focusTracker.restore()
                     self.finishWithText(trimmed)
                 case .failure:
                     if !self.displayedText.isEmpty {
-                        self.focusTracker.restore()
-                        PasteService.deleteBackward(count: self.displayedText.count)
+                        PasteService.deleteBackward(count: self.displayedText.count, focusTarget: self.focusTracker.target)
                     }
                     self.resetTypingState()
                     self.overlay.showError()
@@ -405,16 +406,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         let lang = self.config.language.isEmpty ? nil : self.config.language
                         self.polisher.polish(trimmed, language: lang) { polished in
                             guard self.sessionGeneration == gen else { return }
-                            self.focusTracker.restore()
                             self.overlay.showDone()
                             let output = self.wrapInVoiceTag(polished, raw: trimmed)
-                            PasteService.paste(output, copyToClipboard: self.config.copyToClipboard)
+                            PasteService.paste(output, copyToClipboard: self.config.copyToClipboard, focusTarget: self.focusTracker.target)
                         }
                     } else {
-                        self.focusTracker.restore()
                         self.overlay.showDone()
                         let output = self.wrapInVoiceTag(trimmed)
-                        PasteService.paste(output, copyToClipboard: self.config.copyToClipboard)
+                        PasteService.paste(output, copyToClipboard: self.config.copyToClipboard, focusTarget: self.focusTracker.target)
                     }
                 case .failure:
                     self.overlay.showError()
@@ -433,7 +432,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if trimmed.isEmpty {
             if !displayedText.isEmpty {
-                PasteService.deleteBackward(count: displayedText.count)
+                PasteService.deleteBackward(count: displayedText.count, focusTarget: focusTracker.target)
             }
             resetTypingState()
             overlay.hide()
@@ -448,52 +447,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if config.polishEnabled && polisher.state == .ready {
                 polisher.polish(trimmed, language: lang) { [weak self] polished in
                     guard let self, self.sessionGeneration == gen else { return }
-                    self.focusTracker.restore()
                     self.overlay.showDone()
                     let output = self.wrapInVoiceTag(polished, raw: trimmed)
-                    PasteService.paste(output, copyToClipboard: self.config.copyToClipboard)
+                    PasteService.paste(output, copyToClipboard: self.config.copyToClipboard, focusTarget: self.focusTracker.target)
                     self.resetTypingState()
                 }
             } else {
-                focusTracker.restore()
                 overlay.showDone()
                 let output = wrapInVoiceTag(trimmed)
-                PasteService.paste(output, copyToClipboard: self.config.copyToClipboard)
+                PasteService.paste(output, copyToClipboard: self.config.copyToClipboard, focusTarget: focusTracker.target)
                 resetTypingState()
             }
             return
         }
 
         if config.polishEnabled && polisher.state == .ready {
-            PasteService.replaceText(from: displayedText, to: trimmed)
-            displayedText = trimmed
+            if PasteService.replaceText(from: displayedText, to: trimmed, focusTarget: focusTracker.target) {
+                displayedText = trimmed
+            }
             polisher.polish(trimmed, language: lang) { [weak self] polished in
                 guard let self, self.sessionGeneration == gen else { return }
-                self.focusTracker.restore()
                 let output = self.wrapInVoiceTag(polished, raw: trimmed)
-                PasteService.replaceText(from: self.displayedText, to: output)
-                self.displayedText = output
+                if PasteService.replaceText(from: self.displayedText, to: output, focusTarget: self.focusTracker.target) {
+                    self.displayedText = output
+                }
                 self.resetTypingState()
                 self.overlay.showDone()
             }
         } else {
             let output = wrapInVoiceTag(trimmed)
-            PasteService.replaceText(from: displayedText, to: output)
-            displayedText = output
+            if PasteService.replaceText(from: displayedText, to: output, focusTarget: focusTracker.target) {
+                displayedText = output
+            }
             resetTypingState()
             overlay.showDone()
         }
     }
 
-    private func resetTypingState() {
+    private func resetTypingState(clearFocus: Bool = true) {
         sessionGeneration += 1
         displayedText = ""
         confirmedRaw = ""
         polishedPrefix = ""
         lastPolishBoundary = 0
         isPolishing = false
-        focusTracker.clear()
-        overlay.setAnchor(nil)
+        if clearFocus {
+            focusTracker.clear()
+            overlay.setAnchor(nil)
+        }
     }
 
     // MARK: - Audio level feed

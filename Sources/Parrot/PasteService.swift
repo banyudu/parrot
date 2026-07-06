@@ -2,7 +2,7 @@ import AppKit
 import Carbon
 
 enum PasteService {
-    static func paste(_ text: String, copyToClipboard: Bool = false) {
+    static func paste(_ text: String, copyToClipboard: Bool = false, focusTarget: FocusTarget? = nil) {
         let pb = NSPasteboard.general
         let savedItems = copyToClipboard ? nil : snapshotClipboard(pb)
 
@@ -11,6 +11,13 @@ enum PasteService {
         let expectedChangeCount = pb.changeCount
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard restore(focusTarget) else {
+                if let savedItems, pb.changeCount == expectedChangeCount {
+                    restoreClipboard(pb, items: savedItems)
+                }
+                return
+            }
+
             simulatePaste()
 
             if let savedItems {
@@ -20,6 +27,11 @@ enum PasteService {
                 }
             }
         }
+    }
+
+    private static func restore(_ focusTarget: FocusTarget?) -> Bool {
+        guard let focusTarget else { return true }
+        return focusTarget.restore()
     }
 
     private static func snapshotClipboard(_ pb: NSPasteboard) -> [NSPasteboardItem]? {
@@ -55,8 +67,11 @@ enum PasteService {
         }
     }
 
-    static func typeText(_ text: String) {
-        guard !text.isEmpty else { return }
+    @discardableResult
+    static func typeText(_ text: String, focusTarget: FocusTarget? = nil) -> Bool {
+        guard !text.isEmpty else { return true }
+        guard restore(focusTarget) else { return false }
+
         let src = CGEventSource(stateID: .hidSystemState)
         for scalar in text.unicodeScalars {
             let chars = [UniChar(scalar.value)]
@@ -68,10 +83,14 @@ enum PasteService {
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
         }
+        return true
     }
 
-    static func deleteBackward(count: Int) {
-        guard count > 0 else { return }
+    @discardableResult
+    static func deleteBackward(count: Int, focusTarget: FocusTarget? = nil) -> Bool {
+        guard count > 0 else { return true }
+        guard restore(focusTarget) else { return false }
+
         let src = CGEventSource(stateID: .hidSystemState)
         for _ in 0..<count {
             guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0x33, keyDown: true),
@@ -80,14 +99,18 @@ enum PasteService {
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
         }
+        return true
     }
 
-    static func replaceText(from oldText: String, to newText: String) {
+    @discardableResult
+    static func replaceText(from oldText: String, to newText: String, focusTarget: FocusTarget? = nil) -> Bool {
         let commonLen = zip(oldText, newText).prefix(while: { $0 == $1 }).count
         let deleteCount = oldText.count - commonLen
         let appendStr = String(newText.dropFirst(commonLen))
+        guard restore(focusTarget) else { return false }
         deleteBackward(count: deleteCount)
         typeText(appendStr)
+        return true
     }
 
     private static func simulatePaste() {
