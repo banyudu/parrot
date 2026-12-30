@@ -1,4 +1,7 @@
 import AppKit
+import ApplicationServices
+import Carbon
+import ParrotCore
 
 struct FocusTarget {
     let app: NSRunningApplication
@@ -31,25 +34,144 @@ struct FocusTarget {
 }
 
 final class FocusTracker {
+    /// Caps AX IPC so a hung application can never stall Parrot.
+    private static let systemWide: AXUIElement = {
+        let el = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(el, 0.4)
+        return el
+    }()
+
     private(set) var target: FocusTarget?
+    private(set) var capturedApp: NSRunningApplication?
+    private(set) var delivery: Delivery = .insertAndKeepCopy
+
+    /// Wakes accessibility in Electron/Chromium apps asynchronously while the user speaks.
+    static func prepare() {
+        guard AXIsProcessTrusted(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        _ = systemWide
+        Task.detached(priority: .utility) {
+            let app = AXUIElementCreateApplication(pid)
+            for _ in 0..<8 {
+                var focused: AnyObject?
+                let start = Date()
+                let status = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused)
+                if status == .success || Date().timeIntervalSince(start) > 0.35 {
+                    return
+                }
+                var role: AnyObject?
+                _ = AXUIElementCopyAttributeValue(app, kAXRoleAttribute as CFString, &role)
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
+    }
 
     func capture() {
+        _ = Self.systemWide
         guard let frontApp = NSWorkspace.shared.frontmostApplication else {
             NSLog("[Focus] No frontmost application")
             target = nil
+            capturedApp = nil
+            delivery = .copyOnly
             return
         }
+        capturedApp = frontApp
+
+        guard AXIsProcessTrusted() else {
+            target = nil
+            delivery = .copyOnly
+            return
+        }
+
         let appElement = AXUIElementCreateApplication(frontApp.processIdentifier)
         var focusedValue: AnyObject?
+        let asked = Date()
         let result = AXUIElementCopyAttributeValue(
             appElement, kAXFocusedUIElementAttribute as CFString, &focusedValue
         )
-        guard result == .success else {
+        var element: AXUIElement?
+        if result == .success, let value = focusedValue {
+            element = (value as! AXUIElement)
+        } else if Date().timeIntervalSince(asked) <= 0.35 {
+            var sysFocused: AnyObject?
+            if AXUIElementCopyAttributeValue(Self.systemWide, kAXFocusedUIElementAttribute as CFString, &sysFocused) == .success,
+               let value = sysFocused {
+                element = (value as! AXUIElement)
+            }
+        }
+
+        if let element {
+            target = FocusTarget(app: frontApp, element: element)
+        } else {
             NSLog("[Focus] Cannot get focused element from %@ (error %d)", frontApp.localizedName ?? "?", result.rawValue)
             target = nil
-            return
         }
-        target = FocusTarget(app: frontApp, element: focusedValue as! AXUIElement)
+
+        let hasWindow = Self.attribute(appElement, kAXFocusedWindowAttribute) != nil
+        let snapshot = element.map(Self.describe)
+        if IsSecureEventInputEnabled() {
+            delivery = .copyOnly
+        } else {
+            delivery = FocusPolicy.decide(
+                focus: snapshot,
+                bundleID: frontApp.bundleIdentifier,
+                hasFocusedWindow: hasWindow
+            )
+        }
+    }
+
+    /// Re-evaluates delivery policy right before final text injection (e.g., after Electron AX wakes up).
+    func resolveDelivery() -> Delivery {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled() else {
+            return .copyOnly
+        }
+        if let target {
+            let appElement = AXUIElementCreateApplication(target.app.processIdentifier)
+            let hasWindow = Self.attribute(appElement, kAXFocusedWindowAttribute) != nil
+            return FocusPolicy.decide(
+                focus: Self.describe(target.element),
+                bundleID: target.app.bundleIdentifier,
+                hasFocusedWindow: hasWindow
+            )
+        }
+        guard let app = capturedApp ?? NSWorkspace.shared.frontmostApplication else {
+            return .copyOnly
+        }
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        var focusedValue: AnyObject?
+        let element: AXUIElement? = AXUIElementCopyAttributeValue(
+            appElement, kAXFocusedUIElementAttribute as CFString, &focusedValue
+        ) == .success ? (focusedValue as! AXUIElement) : nil
+        if let element {
+            target = FocusTarget(app: app, element: element)
+        }
+        let hasWindow = Self.attribute(appElement, kAXFocusedWindowAttribute) != nil
+        return FocusPolicy.decide(
+            focus: element.map(Self.describe),
+            bundleID: app.bundleIdentifier,
+            hasFocusedWindow: hasWindow
+        )
+    }
+
+    private static func describe(_ element: AXUIElement) -> FocusSnapshot {
+        FocusSnapshot(
+            role: attribute(element, kAXRoleAttribute) as? String,
+            subrole: attribute(element, kAXSubroleAttribute) as? String,
+            isValueSettable: isSettable(element, kAXValueAttribute),
+            isSelectedTextSettable: isSettable(element, kAXSelectedTextAttribute),
+            hasSelectedTextRange: attribute(element, kAXSelectedTextRangeAttribute) != nil,
+            isEnabled: (attribute(element, kAXEnabledAttribute) as? Bool) ?? true
+        )
+    }
+
+    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+    }
+
+    private static func isSettable(_ element: AXUIElement, _ name: String) -> Bool {
+        var settable: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(element, name as CFString, &settable) == .success && settable.boolValue
     }
 
     func restore() -> Bool {
@@ -131,7 +253,7 @@ final class FocusTracker {
     }
 
     private func axRectToScreen(_ axRect: CGRect) -> CGRect {
-        let screenH = NSScreen.main?.frame.height ?? 0
+        let screenH = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 0
         return CGRect(
             x: axRect.origin.x,
             y: screenH - axRect.origin.y - axRect.height,
@@ -142,5 +264,7 @@ final class FocusTracker {
 
     func clear() {
         target = nil
+        capturedApp = nil
+        delivery = .insertAndKeepCopy
     }
 }

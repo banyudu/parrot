@@ -1,11 +1,26 @@
 import AppKit
 import Foundation
+import ParrotCore
+
+struct HistoryEntry: Codable, Hashable, Sendable {
+    let id: UUID
+    var text: String
+    let raw: String
+    let timestamp: Date
+
+    init(id: UUID = UUID(), text: String, raw: String, timestamp: Date = Date()) {
+        self.id = id
+        self.text = text
+        self.raw = raw
+        self.timestamp = timestamp
+    }
+}
 
 struct AppConfig: Codable {
     var model: String = "mlx-community/Qwen3-ASR-1.7B-bf16"
     var hotkeyKeyCode: Int = 0x36        // Right Command
     var hotkeyModifiers: Int = 0
-    var hotkeyMode: String = "toggle"     // "toggle" or "hold"
+    var hotkeyMode: String = "smart"      // "smart", "toggle", or "hold"
     var hotkeyIsMediaKey: Bool = false
     var language: String = ""            // empty = auto-detect
     var copyToClipboard: Bool = false
@@ -20,11 +35,86 @@ struct AppConfig: Codable {
 
     // Output format
     var voiceTagEnabled: Bool = false
+    var cjkLatinSpacing: Bool = true
+    var omitFinalStop: Bool = false
+
+    // Vocabulary, learned corrections, and recent history
+    var vocabulary: [String] = []
+    var corrections: [Correction] = []
+    var keepHistory: Bool = true
+    var history: [HistoryEntry] = []
 
     static let defaultUseHFMirror: Bool = {
         let region = Locale.current.region?.identifier ?? ""
         return ["CN"].contains(region)
     }()
+
+    static let polishModelOptions: [(label: String, repoId: String)] = [
+        ("Qwen3-4B (4bit)", "mlx-community/Qwen3-4B-4bit"),
+        ("Qwen3.5-2B (4bit)", "mlx-community/Qwen3.5-2B-4bit"),
+    ]
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = AppConfig()
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
+        hotkeyKeyCode = try c.decodeIfPresent(Int.self, forKey: .hotkeyKeyCode) ?? defaults.hotkeyKeyCode
+        hotkeyModifiers = try c.decodeIfPresent(Int.self, forKey: .hotkeyModifiers) ?? defaults.hotkeyModifiers
+        hotkeyMode = try c.decodeIfPresent(String.self, forKey: .hotkeyMode) ?? defaults.hotkeyMode
+        hotkeyIsMediaKey = try c.decodeIfPresent(Bool.self, forKey: .hotkeyIsMediaKey) ?? defaults.hotkeyIsMediaKey
+        language = try c.decodeIfPresent(String.self, forKey: .language) ?? defaults.language
+        copyToClipboard = try c.decodeIfPresent(Bool.self, forKey: .copyToClipboard) ?? defaults.copyToClipboard
+        useHFMirror = try c.decodeIfPresent(Bool.self, forKey: .useHFMirror) ?? defaults.useHFMirror
+        modelVariants = try c.decodeIfPresent([String: String].self, forKey: .modelVariants) ?? defaults.modelVariants
+        polishEnabled = try c.decodeIfPresent(Bool.self, forKey: .polishEnabled) ?? defaults.polishEnabled
+        polishModel = try c.decodeIfPresent(String.self, forKey: .polishModel) ?? defaults.polishModel
+        streamingEnabled = try c.decodeIfPresent(Bool.self, forKey: .streamingEnabled) ?? defaults.streamingEnabled
+        idleOffloadMinutes = try c.decodeIfPresent(Int.self, forKey: .idleOffloadMinutes) ?? defaults.idleOffloadMinutes
+        voiceTagEnabled = try c.decodeIfPresent(Bool.self, forKey: .voiceTagEnabled) ?? defaults.voiceTagEnabled
+        cjkLatinSpacing = try c.decodeIfPresent(Bool.self, forKey: .cjkLatinSpacing) ?? defaults.cjkLatinSpacing
+        omitFinalStop = try c.decodeIfPresent(Bool.self, forKey: .omitFinalStop) ?? defaults.omitFinalStop
+        vocabulary = try c.decodeIfPresent([String].self, forKey: .vocabulary) ?? defaults.vocabulary
+        corrections = try c.decodeIfPresent([Correction].self, forKey: .corrections) ?? defaults.corrections
+        keepHistory = try c.decodeIfPresent(Bool.self, forKey: .keepHistory) ?? defaults.keepHistory
+        history = try c.decodeIfPresent([HistoryEntry].self, forKey: .history) ?? defaults.history
+    }
+
+    var tapMode: TapDetector.Mode {
+        TapDetector.Mode(rawValue: hotkeyMode) ?? .smart
+    }
+
+    mutating func remember(text: String, raw: String) {
+        guard keepHistory, !text.isEmpty else { return }
+        history.insert(HistoryEntry(text: text, raw: raw), at: 0)
+        if history.count > 100 {
+            history.removeLast(history.count - 100)
+        }
+        save()
+    }
+
+    mutating func addVocabulary(_ word: String) {
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !vocabulary.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) else { return }
+        vocabulary.append(trimmed)
+        save()
+    }
+
+    mutating func removeVocabulary(_ word: String) {
+        vocabulary.removeAll { $0 == word }
+        save()
+    }
+
+    mutating func addCorrection(_ correction: Correction) {
+        corrections = Corrections.adding(correction, to: corrections)
+        save()
+    }
+
+    mutating func removeCorrection(_ correction: Correction) {
+        corrections.removeAll { $0 == correction }
+        save()
+    }
 
     // MARK: - Persistence
 

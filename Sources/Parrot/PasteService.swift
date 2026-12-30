@@ -1,31 +1,150 @@
 import AppKit
 import Carbon
+import ParrotCore
 
 enum PasteService {
-    static func paste(_ text: String, copyToClipboard: Bool = false, focusTarget: FocusTarget? = nil) {
+    enum DeliveryOutcome: Equatable {
+        case inserted
+        case copied
+    }
+
+    private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    private static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+    private static var borrowed: (items: [NSPasteboardItem], changeCount: Int)?
+
+    /// True while a temporary dictation promise is still on the pasteboard awaiting restore.
+    static var isLending: Bool {
+        borrowed?.changeCount == NSPasteboard.general.changeCount
+    }
+
+    static func deliver(
+        _ text: String,
+        delivery: Delivery,
+        copyToClipboard: Bool = false,
+        focusTarget: FocusTarget? = nil,
+        completion: @escaping (DeliveryOutcome) -> Void = { _ in }
+    ) {
         let pb = NSPasteboard.general
-        let savedItems = copyToClipboard ? nil : snapshotClipboard(pb)
+        let effectiveDelivery: Delivery = (copyToClipboard || !AXIsProcessTrusted() || IsSecureEventInputEnabled())
+            ? .copyOnly
+            : delivery
 
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-        let expectedChangeCount = pb.changeCount
+        guard effectiveDelivery != .copyOnly else {
+            pb.emptyForThisMac()
+            pb.setString(text, forType: .string)
+            completion(.copied)
+            return
+        }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            guard restore(focusTarget) else {
-                if let savedItems, pb.changeCount == expectedChangeCount {
-                    restoreClipboard(pb, items: savedItems)
-                }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+            if let focusTarget, !focusTarget.restore() {
+                pb.emptyForThisMac()
+                pb.setString(text, forType: .string)
+                completion(.copied)
                 return
             }
 
-            simulatePaste()
+            if effectiveDelivery == .insertAndKeepCopy {
+                pasteAndWatch(text, on: pb, completion: completion)
+                return
+            }
 
-            if let savedItems {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    guard pb.changeCount == expectedChangeCount else { return }
-                    restoreClipboard(pb, items: savedItems)
+            if canSnapshotWithoutPrompt(pb) {
+                lend(text, on: pb)
+                simulatePaste()
+            } else {
+                pb.emptyForThisMac()
+                pb.setString(text, forType: .string)
+                pb.setData(Data(), forType: transientType)
+                simulatePaste()
+            }
+            completion(.inserted)
+        }
+    }
+
+    static func paste(_ text: String, copyToClipboard: Bool = false, focusTarget: FocusTarget? = nil) {
+        deliver(text, delivery: .insert, copyToClipboard: copyToClipboard, focusTarget: focusTarget)
+    }
+
+    /// Copies text locally (never synced to other devices via Universal Clipboard).
+    static func copyLocal(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.emptyForThisMac()
+        pb.setString(text, forType: .string)
+    }
+
+    private static func canSnapshotWithoutPrompt(_ pb: NSPasteboard) -> Bool {
+        if #available(macOS 15.4, *) {
+            return pb.accessBehavior == .alwaysAllow
+        }
+        return true
+    }
+
+    private static func lend(_ text: String, on pb: NSPasteboard) {
+        let old: [NSPasteboardItem]
+        if let existing = borrowed, existing.changeCount == pb.changeCount {
+            old = existing.items
+        } else {
+            old = snapshotClipboard(pb) ?? []
+        }
+
+        let promise = TextPromise(text)
+        pb.emptyForThisMac()
+        pb.writeObjects([promise.item(marked: transientType)])
+        let ours = pb.changeCount
+        borrowed = (old, ours)
+
+        Task { @MainActor in
+            // Give apps (including ones that read the clipboard twice) time to claim the promise.
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            if !promise.wasTaken {
+                for _ in 0..<100 where !promise.wasTaken && pb.changeCount == ours {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+            guard pb.changeCount == ours else { return }
+            borrowed = nil
+            let isSecret = old.contains { $0.types.contains(concealedType) }
+            if !promise.wasTaken || isSecret {
+                pb.emptyForThisMac()
+            } else {
+                pb.clearContents()
+            }
+            if !promise.wasTaken {
+                // Materialize plain text so it survives if Parrot exits.
+                pb.setString(text, forType: .string)
+            } else if !old.isEmpty {
+                pb.writeObjects(old)
+            }
+        }
+    }
+
+    private static func pasteAndWatch(
+        _ text: String,
+        on pb: NSPasteboard,
+        completion: @escaping (DeliveryOutcome) -> Void
+    ) {
+        let promise = TextPromise(text)
+        pb.emptyForThisMac()
+        pb.writeObjects([promise.item(marked: transientType)])
+        let ours = pb.changeCount
+        simulatePaste()
+
+        Task { @MainActor in
+            for _ in 0..<60 {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+                if promise.wasTaken {
+                    completion(.inserted)
+                    return
                 }
             }
+            // Nobody claimed the pasteboard within 600ms; materialize plain text so the user can press Cmd+V.
+            if pb.changeCount == ours {
+                pb.emptyForThisMac()
+                pb.setString(text, forType: .string)
+            }
+            completion(.copied)
         }
     }
 
@@ -80,6 +199,8 @@ enum PasteService {
             else { continue }
             down.keyboardSetUnicodeString(stringLength: 1, unicodeString: chars)
             up.keyboardSetUnicodeString(stringLength: 1, unicodeString: chars)
+            down.setIntegerValueField(.eventSourceUserData, value: HotkeyManager.ownEventTag)
+            up.setIntegerValueField(.eventSourceUserData, value: HotkeyManager.ownEventTag)
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
         }
@@ -96,6 +217,8 @@ enum PasteService {
             guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0x33, keyDown: true),
                   let up = CGEvent(keyboardEventSource: src, virtualKey: 0x33, keyDown: false)
             else { continue }
+            down.setIntegerValueField(.eventSourceUserData, value: HotkeyManager.ownEventTag)
+            up.setIntegerValueField(.eventSourceUserData, value: HotkeyManager.ownEventTag)
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
         }
@@ -114,14 +237,44 @@ enum PasteService {
     }
 
     private static func simulatePaste() {
-        let src = CGEventSource(stateID: .hidSystemState)
+        let src = CGEventSource(stateID: .combinedSessionState)
         guard let down = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true),
               let up   = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false)
         else { return }
 
         down.flags = .maskCommand
         up.flags   = .maskCommand
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
+        down.setIntegerValueField(.eventSourceUserData, value: HotkeyManager.ownEventTag)
+        up.setIntegerValueField(.eventSourceUserData, value: HotkeyManager.ownEventTag)
+        down.post(tap: .cgSessionEventTap)
+        up.post(tap: .cgSessionEventTap)
+    }
+}
+
+private extension NSPasteboard {
+    /// Prevents dictated text from syncing to nearby devices over Universal Clipboard.
+    func emptyForThisMac() {
+        prepareForNewContents(with: .currentHostOnly)
+    }
+}
+
+private final class TextPromise: NSObject, NSPasteboardItemDataProvider {
+    private let text: String
+    private(set) var wasTaken = false
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    func item(marked mark: NSPasteboard.PasteboardType) -> NSPasteboardItem {
+        let item = NSPasteboardItem()
+        item.setDataProvider(self, forTypes: [.string])
+        item.setData(Data(), forType: mark)
+        return item
+    }
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        wasTaken = true
+        item.setString(text, forType: type)
     }
 }

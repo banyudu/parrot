@@ -45,17 +45,28 @@ main.swift → AppDelegate (coordinator)
 
 | File | Type | Responsibility |
 |------|------|----------------|
+| `Sources/ParrotCore/TapDetector.swift` | `struct` | Interference-aware modifier tap/hold/smart state machine |
+| `Sources/ParrotCore/FocusPolicy.swift` | `enum` | Three-way focus delivery policy (`insert` / `insertAndKeepCopy` / `copyOnly`), password-field guard, terminal allowlist |
+| `Sources/ParrotCore/PolishGuard.swift` | `enum` | LCS-based deterministic guardrail verifying LLM polish outputs against hallucinations |
+| `Sources/ParrotCore/SpokenTokens.swift` | `struct` | Spoken token/number normalizer used by `PolishGuard` and `SpokenCorrection` |
+| `Sources/ParrotCore/SpokenCorrection.swift` | `struct` | Detects spoken self-corrections (`不对`/`说错了`/`no wait`/`sorry`) |
+| `Sources/ParrotCore/TextNormalizer.swift` | `enum` | CJK-Latin spacing, spoken number conversion, filler stripping, `PolishGate` sentence splitting and gating |
+| `Sources/ParrotCore/Corrections.swift` | `enum` | Deterministic word-boundary replacement and edit-diff correction learning |
+| `Sources/ParrotCore/Segmenter.swift` | `struct` | Long-recording silence segmentation (`Segmenter`) and speech/quiet detection (`Loudness`) |
+| `Sources/ParrotCore/LoopDetector.swift` | `enum` | ASR repetition-loop detection/collapse and vocabulary-echo guard |
 | `main.swift` | Entry point | Sets `.accessory` policy, creates AppDelegate, runs app loop |
-| `AppDelegate.swift` | `final class` | Central orchestration, recording state machine, streaming text assembly, idle offload |
-| `Config.swift` | `struct AppConfig: Codable` | All user preferences, model catalogue, hotkey helpers. Persists to `~/.config/parrot/config.json` |
-| `ASRBridge.swift` | `final class` | MLX Audio model lifecycle, streaming sessions (Qwen3 only), batch transcription |
-| `AudioRecorder.swift` | `final class` | AVAudioEngine tap, hardware→16kHz resampling, WAV file export |
-| `TextPolisher.swift` | `final class` | MLX LLM model lifecycle, chat-based polish with hardcoded system prompt |
-| `PasteService.swift` | `enum` (namespace) | `paste()` via clipboard+Cmd+V, `typeText()` per-character, `replaceText()` differential, `deleteBackward()` |
-| `HotkeyManager.swift` | `final class` | Three modes: Carbon `RegisterEventHotKey`, modifier-only via `.flagsChanged`, media keys via `.systemDefined` |
-| `OverlayPanel.swift` | `final class` | Two floating NSPanels: indicator (waveform/dot) + text display |
-| `StatusBar.swift` | `final class` | NSStatusItem with full menu (model/language/mode selectors, update check) |
-| `AutoUpdater.swift` | `final class` (singleton) | Checks `api.github.com/repos/banyudu/parrot/releases/latest`, semver comparison, NSAlert |
+| `AppDelegate.swift` | `final class` | Central orchestration, recording state machine, streaming text assembly, idle offload, memory pressure, cancel/recover, batch segmentation |
+| `Config.swift` | `struct AppConfig: Codable` | Backward-compatible user preferences, model/polish catalogues, vocabulary, corrections, history. Persists to `~/.config/parrot/config.json` |
+| `ASRBridge.swift` | `final class` | MLX Audio model lifecycle, 1s silence GPU warmup, streaming & in-memory batch transcription with Qwen3-ASR `context` vocabulary and loop/echo guards |
+| `AudioRecorder.swift` | `final class` | AVAudioEngine tap, hardware→16kHz resampling, CoreAudio hot-plug/sample-rate/silent-stall watchdog |
+| `TextPolisher.swift` | `final class` | MLX LLM lifecycle, `PolishGate` + `PolishGuard`, few-shot `tidy`/`correct` prompts, KV cache prefix reuse, session memoization |
+| `PasteService.swift` | `enum` (namespace) | `deliver()` via `TextPromise` (`currentHostOnly` + `TransientType`), `pasteAndWatch()`, differential `replaceText()`, self-event tagging |
+| `FocusTracker.swift` | `final class` | AX focus capture with 0.4s timeout, Electron AX wake-up (`prepare()`), `FocusPolicy` resolution, caret/window anchoring |
+| `HotkeyManager.swift` | `final class` | Dedicated-thread `CGEventTap` with `TapDetector`, `Esc` swallow, Secure Event Input fallback, Carbon/media-key paths, `SystemKeys` conflict detection |
+| `OverlayPanel.swift` | `final class` | Floating NSPanels: indicator (waveform/dot/copied) + text/notice display |
+| `StatusBar.swift` | `final class` | NSStatusItem menu (recover, history & correct, polish model, formatting, vocabulary, corrections, ASR model, hotkey mode) |
+| `AutoUpdater.swift` | `final class` (singleton) | Checks GitHub releases, verifies `SecRequirement` signer match, in-place DMG/ZIP replacement & relaunch |
+| `ModelMemory.swift` | `enum` | Sets `Memory.cacheLimit` (512 MB) and releases MLX cache + `MLXRandom` + `malloc_zone_pressure_relief` |
 
 ## Key Concurrency Patterns
 

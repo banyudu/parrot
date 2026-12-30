@@ -8,12 +8,15 @@ Parrot lives in your menu bar, records speech via a global hotkey, transcribes i
 
 - **100% on-device** — no network required, no data leaves your machine
 - **Real-time streaming** — see transcription appear as you speak
-- **LLM polish** — automatically fix punctuation, remove filler words, and clean up dictation artifacts
+- **Guarded LLM polish** — few-shot `tidy` + self-correction prompts with KV cache prefix reuse, `PolishGate` fast-path skipping, and deterministic `PolishGuard` rollback against hallucinations
+- **Interference-aware smart hotkey** — hybrid tap-to-toggle + hold push-to-talk (plus dedicated Toggle / Hold modes), rejects modifier chords like `⌘C`/`⌘V`, supports `Esc` cancel with 5-minute recovery
+- **Focus-aware delivery & clipboard safety** — never pastes into password fields, keeps Universal Clipboard / clipboard managers clean via `TextPromise`, restores previous clipboard only after the target app reads it
+- **Vocabulary & self-learning corrections** — bias Qwen3-ASR with custom terms, browse recent history, and edit mistakes to learn deterministic replacement rules
+- **Long-recording segmentation & mic resilience** — automatic silence-based chunking in batch mode, CoreAudio hot-plug/stall recovery, and memory-pressure model offloading
 - **Multiple ASR models** — choose from Qwen3-ASR, Parakeet-TDT, or Voxtral-Mini
 - **Multilingual** — supports English, Chinese, and auto-detection
 - **Menu bar app** — lightweight, stays out of your way
-- **Auto-updates** — checks GitHub releases and notifies you of new versions
-- **Configurable hotkey** — hold or toggle mode, supports modifier keys and media keys
+- **In-place auto-updates** — verifies code signature continuity and updates in place without resetting Accessibility permissions
 - **Idle offload** — automatically unloads models after inactivity to reclaim RAM
 
 ## Requirements
@@ -49,11 +52,17 @@ make install                  # copies to /Applications
 
 | Option | Description |
 |--------|-------------|
+| **↩ Recover** | Appears for 5 minutes after `Esc` cancel or error to recover audio |
+| **History & Correct** | Click recent entries to copy, or edit to auto-learn correction rules |
 | **Polish** | Toggle LLM text cleanup on/off |
+| **Polish Model** | Switch between `Qwen3-4B (4bit)` and `Qwen3.5-2B (4bit)` |
 | **Streaming** | Toggle real-time transcription |
+| **Formatting** | Toggle CJK-Latin spacing, omit trailing period, or `<voice>` tags |
+| **Vocabulary** | Manage custom terms injected into Qwen3-ASR context |
+| **Corrections** | Manage deterministic mishearing replacement rules |
 | **Language** | Auto, English, or Chinese |
 | **Model** | Switch between ASR models |
-| **Mode** | Hold (record while held) or Toggle (press to start/stop) |
+| **Hotkey Mode** | Smart (Tap + Hold), Toggle, or Hold (Push-to-Talk) |
 | **Check for Updates** | Manually check for a newer version |
 
 ### Configuration
@@ -62,15 +71,20 @@ Settings are stored at `~/.config/parrot/config.json` and can be edited directly
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `model` | `Qwen3-ASR-0.6B-8bit` | ASR model to use |
+| `model` | `Qwen3-ASR-1.7B-bf16` | ASR model to use |
 | `hotkeyKeyCode` | `0x36` (Right Cmd) | Hotkey key code |
-| `hotkeyMode` | `hold` | `hold` or `toggle` |
+| `hotkeyMode` | `smart` | `smart`, `toggle`, or `hold` |
 | `polishEnabled` | `true` | Enable LLM text polishing |
-| `polishModel` | `Qwen3-4B-4bit` | LLM model for polishing |
+| `polishModel` | `Qwen3-4B-4bit` | LLM model for polishing (`Qwen3-4B-4bit` or `Qwen3.5-2B-4bit`) |
 | `streamingEnabled` | `true` | Enable real-time streaming |
 | `idleOffloadMinutes` | `5` | Minutes before offloading models (0 = never) |
 | `language` | `""` (auto) | Force language: `en`, `zh`, or `""` |
 | `copyToClipboard` | `false` | Copy result to clipboard instead of typing |
+| `cjkLatinSpacing` | `true` | Insert spaces between CJK and Latin/digits |
+| `omitFinalStop` | `false` | Strip trailing full stop for chat-style output |
+| `vocabulary` | `[]` | Custom words/terms passed as Qwen3-ASR context |
+| `corrections` | `[]` | Learned `heard -> meant` deterministic replacements |
+| `keepHistory` | `true` | Keep the last 100 dictations locally |
 
 ## Available Models
 
@@ -87,6 +101,18 @@ Settings are stored at `~/.config/parrot/config.json` and can be edited directly
 ### Polish (LLM)
 
 The default polish model is `Qwen3-4B-4bit`. It corrects punctuation, removes filler words, and cleans up dictation artifacts while preserving the original meaning and language.
+
+### Shared model cache
+
+Parrot loads ASR and polish models directly from the standard Hugging Face Hub cache,
+`~/.cache/huggingface/hub`. Python tools such as `mlx-lm` can reuse the same model
+snapshots, including `mlx-community/Qwen3-4B-4bit`, without a second copy of the weights.
+Existing complete snapshots work offline; incomplete downloads are resumed through the Hub.
+
+The cache respects `HF_HUB_CACHE` and `HF_HOME`. Use the same settings for Parrot and
+your other tools if you override the default. Shell environment variables do not
+automatically apply to an app opened from Finder. Sharing the cache saves disk space;
+each process still allocates its own inference memory.
 
 ## How It Works
 

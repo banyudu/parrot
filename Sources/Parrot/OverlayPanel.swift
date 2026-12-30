@@ -141,12 +141,13 @@ final class OverlayPanel {
 
     // MARK: - Public
 
-    func showRecording() {
+    func showRecording(startupTrace: RecordingStartupTrace? = nil) {
         dismissTimer?.invalidate()
         dismissTimer = nil
         stopPulse()
         dotView.isHidden = true
         waveView.isHidden = false
+        waveView.startupTrace = startupTrace
 
         panel.alphaValue = 1
         panel.orderFrontRegardless()
@@ -186,6 +187,47 @@ final class OverlayPanel {
 
         dismissTimer?.invalidate()
         dismissTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
+            self?.hide()
+        }
+    }
+
+    func showCopied(_ preview: String? = nil) {
+        stopWaveAnimation()
+        stopPulse()
+        waveView.isHidden = true
+        dotView.isHidden = false
+        dotView.color = .systemGreen
+        dotView.layer?.removeAnimation(forKey: "pulse")
+        dotView.layer?.opacity = 1.0
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
+
+        let msg: String
+        if let preview, !preview.isEmpty {
+            msg = "Copied (⌘V): \(preview)"
+        } else {
+            msg = "Copied — Press ⌘V to paste"
+        }
+        updateText(msg, provisional: "")
+
+        dismissTimer?.invalidate()
+        dismissTimer = Timer.scheduledTimer(withTimeInterval: 2.2, repeats: false) { [weak self] _ in
+            self?.hide()
+        }
+    }
+
+    func showNotice(_ message: String, duration: TimeInterval = 2.0) {
+        stopWaveAnimation()
+        stopPulse()
+        waveView.isHidden = true
+        dotView.isHidden = true
+        panel.orderOut(nil)
+        panel.alphaValue = 0
+
+        updateText(message, provisional: "")
+
+        dismissTimer?.invalidate()
+        dismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
             self?.hide()
         }
     }
@@ -273,6 +315,7 @@ private final class WaveBarView: NSView {
     private var phases: [Double] = (0..<kBarCount).map { _ in Double.random(in: 0...(.pi * 2)) }
     private var time: Double = 0
     var audioLevel: Float = 0
+    var startupTrace: RecordingStartupTrace?
 
     func tick() {
         time += 0.07
@@ -280,6 +323,10 @@ private final class WaveBarView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if let trace = startupTrace {
+            startupTrace = nil
+            trace.mark("First waveform draw")
+        }
         let raw = Double(min(audioLevel / 0.04, 1.0))
         let level = sqrt(raw)
         let dynamicMax = kIdleH + CGFloat(level) * (kBarMaxH - kIdleH)

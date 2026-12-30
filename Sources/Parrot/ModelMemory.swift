@@ -1,10 +1,19 @@
+import Darwin
 import Foundation
 import MLX
 
 enum ModelMemory {
+    static func configure() {
+        // Keep reusable GPU buffers bounded; anything above is returned to macOS.
+        Memory.cacheLimit = 512 << 20
+    }
+
     static func releaseCachedBuffers(reason: String) {
         let before = Memory.snapshot()
         Memory.clearCache()
+        // Break any retained random-state chain from model initialization and ask malloc to return pages.
+        MLXRandom.seed(0)
+        malloc_zone_pressure_relief(nil, 0)
         let after = Memory.snapshot()
         NSLog(
             "[Memory] %@ cleared MLX cache. before active=%@ cache=%@ peak=%@; after active=%@ cache=%@ peak=%@",

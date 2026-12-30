@@ -2,6 +2,7 @@ import Foundation
 import MLXAudioSTT
 import MLXAudioCore
 import MLX
+import ParrotCore
 
 final class ASRBridge {
     enum State: Equatable { case idle, downloading(Double), loading, ready, error(String) }
@@ -11,6 +12,7 @@ final class ASRBridge {
 
     private var model: (any STTGenerationModel)?
     private var qwen3Model: Qwen3ASRModel?
+    private var loadGeneration = 0
     private let queue = DispatchQueue(label: "com.parrot.asr", qos: .userInitiated)
 
     private var streamSession: StreamingInferenceSession?
@@ -18,13 +20,8 @@ final class ASRBridge {
 
     func start(model modelId: String, useHFMirror: Bool = false) {
         stop()
+        let generation = loadGeneration
         setState(.loading)
-
-        if useHFMirror {
-            setenv("HF_ENDPOINT", "https://hf-mirror.com", 1)
-        } else {
-            unsetenv("HF_ENDPOINT")
-        }
 
         guard let family = AppConfig.modelFamilies.first(where: { $0.hasVariant(modelId) }) else {
             setState(.error("Unknown model: \(modelId)"))
@@ -34,18 +31,31 @@ final class ASRBridge {
 
         Task.detached { [weak self] in
             do {
-                let loaded: any STTGenerationModel = try await Self.load(kind: kind, modelId: modelId)
+                let directory = try await HuggingFaceModelStore.directory(
+                    for: modelId, useHFMirror: useHFMirror
+                )
+                let loaded: any STTGenerationModel = try await Self.load(kind: kind, directory: directory)
                 let qwen3 = loaded as? Qwen3ASRModel
+                // Pre-compile Metal kernels on 1s of silence so the first real dictation has no stall.
+                if let qwen3 {
+                    _ = qwen3.generate(
+                        audio: MLXArray([Float](repeating: 0, count: 16_000)),
+                        maxTokens: 4,
+                        temperature: 0.0
+                    )
+                }
                 DispatchQueue.main.async {
-                    self?.model = loaded
-                    self?.qwen3Model = qwen3
-                    self?.setState(.ready)
+                    guard let self, self.loadGeneration == generation else { return }
+                    self.model = loaded
+                    self.qwen3Model = qwen3
+                    self.setState(.ready)
                 }
             } catch {
                 let msg = error.localizedDescription
                 NSLog("[ASR] Failed to load model: %@", msg)
                 DispatchQueue.main.async {
-                    self?.setState(.error(msg))
+                    guard let self, self.loadGeneration == generation else { return }
+                    self.setState(.error(msg))
                 }
             }
         }
@@ -53,19 +63,20 @@ final class ASRBridge {
 
     private static func load(
         kind: AppConfig.ModelFamily.Kind,
-        modelId: String
+        directory: URL
     ) async throws -> any STTGenerationModel {
         switch kind {
-        case .qwen3ASR:         return try await Qwen3ASRModel.fromPretrained(modelId)
-        case .parakeet:         return try await ParakeetModel.fromPretrained(modelId)
-        case .voxtralRealtime:  return try await VoxtralRealtimeModel.fromPretrained(modelId)
-        case .glmASR:           return try await GLMASRModel.fromPretrained(modelId)
-        case .graniteSpeech:    return try await GraniteSpeechModel.fromPretrained(modelId)
-        case .cohereTranscribe: return try await CohereTranscribeModel.fromPretrained(modelId)
+        case .qwen3ASR:         return try await Qwen3ASRModel.fromModelDirectory(directory)
+        case .parakeet:         return try ParakeetModel.fromDirectory(directory)
+        case .voxtralRealtime:  return try VoxtralRealtimeModel.fromDirectory(directory)
+        case .glmASR:           return try await GLMASRModel.fromModelDirectory(directory)
+        case .graniteSpeech:    return try await GraniteSpeechModel.fromModelDirectory(directory)
+        case .cohereTranscribe: return try CohereTranscribeModel.fromDirectory(directory)
         }
     }
 
     func stop() {
+        loadGeneration += 1
         cancelStream()
         model = nil
         qwen3Model = nil
@@ -95,9 +106,12 @@ final class ASRBridge {
             for await event in session.events {
                 switch event {
                 case .displayUpdate(let confirmed, let provisional):
-                    DispatchQueue.main.async { onUpdate(confirmed, provisional) }
+                    let c = LoopDetector.collapseLoop(confirmed)
+                    let p = LoopDetector.collapseLoop(provisional)
+                    DispatchQueue.main.async { onUpdate(c, p) }
                 case .ended(let fullText):
-                    DispatchQueue.main.async { onUpdate(fullText, "") }
+                    let final = LoopDetector.collapseLoop(fullText)
+                    DispatchQueue.main.async { onUpdate(final, "") }
                 default:
                     break
                 }
@@ -142,11 +156,74 @@ final class ASRBridge {
 
     // MARK: - Batch (fallback for non-Qwen3 models)
 
-    func transcribe(audioPath: String, language: String?, completion: @escaping (Result<String, Error>) -> Void) {
+    func transcribe(
+        samples: [Float],
+        language: String?,
+        vocabulary: [String] = [],
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
         guard let model = self.model else {
             completion(.failure(NSError(domain: "ASR", code: -2, userInfo: [NSLocalizedDescriptionKey: "Model not loaded"])))
             return
         }
+        guard Loudness.containsSpeech(samples) else {
+            DispatchQueue.main.async { completion(.success("")) }
+            return
+        }
+        let qwen3 = self.qwen3Model
+        let context = vocabulary.joined(separator: ", ")
+
+        queue.async {
+            let audioArray = MLXArray(samples)
+            let rawText: String
+            if let qwen3 {
+                let lang = (language ?? "").isEmpty ? nil : language
+                let output = qwen3.generate(
+                    audio: audioArray,
+                    temperature: 0.0,
+                    context: context,
+                    language: lang
+                )
+                rawText = output.text
+            } else if let lang = language, !lang.isEmpty {
+                let d = model.defaultGenerationParameters
+                let params = STTGenerateParameters(
+                    maxTokens: d.maxTokens,
+                    temperature: d.temperature,
+                    topP: d.topP,
+                    topK: d.topK,
+                    verbose: d.verbose,
+                    language: lang,
+                    chunkDuration: d.chunkDuration,
+                    minChunkDuration: d.minChunkDuration
+                )
+                rawText = model.generate(audio: audioArray, generationParameters: params).text
+            } else {
+                rawText = model.generate(audio: audioArray).text
+            }
+
+            let cleaned = LoopDetector.isVocabularyEcho(rawText, vocabulary: vocabulary)
+                ? ""
+                : LoopDetector.collapseLoop(rawText)
+
+            DispatchQueue.main.async {
+                completion(.success(cleaned))
+            }
+        }
+    }
+
+    func transcribe(
+        audioPath: String,
+        language: String?,
+        vocabulary: [String] = [],
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        guard let model = self.model else {
+            completion(.failure(NSError(domain: "ASR", code: -2, userInfo: [NSLocalizedDescriptionKey: "Model not loaded"])))
+            return
+        }
+        let qwen3 = self.qwen3Model
+        let context = vocabulary.joined(separator: ", ")
 
         queue.async {
             do {
@@ -154,7 +231,15 @@ final class ASRBridge {
                 let (_, audioArray) = try loadAudioArray(from: url, sampleRate: 16000)
 
                 let output: STTOutput
-                if let lang = language, !lang.isEmpty {
+                if let qwen3 {
+                    let lang = (language ?? "").isEmpty ? nil : language
+                    output = qwen3.generate(
+                        audio: audioArray,
+                        temperature: 0.0,
+                        context: context,
+                        language: lang
+                    )
+                } else if let lang = language, !lang.isEmpty {
                     let d = model.defaultGenerationParameters
                     let params = STTGenerateParameters(
                         maxTokens: d.maxTokens,
@@ -171,8 +256,12 @@ final class ASRBridge {
                     output = model.generate(audio: audioArray)
                 }
 
+                let cleaned = LoopDetector.isVocabularyEcho(output.text, vocabulary: vocabulary)
+                    ? ""
+                    : LoopDetector.collapseLoop(output.text)
+
                 DispatchQueue.main.async {
-                    completion(.success(output.text))
+                    completion(.success(cleaned))
                 }
             } catch {
                 NSLog("[ASR] Transcription error: %@", error.localizedDescription)

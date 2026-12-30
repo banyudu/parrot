@@ -1,0 +1,281 @@
+import Foundation
+
+/// Deterministic clean-up that runs on every result, with or without the language model.
+public enum TextNormalizer {
+    public static func normalize(_ text: String, spacing: Bool = true) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = convertNumbers(s)
+        if spacing { s = addSpacing(s) }
+        // "0.6 B" is a size, not two words. Two-letter units keep their space: 1.5 GB.
+        return replace(s, #"([0-9]) ([BKMGk])(?![A-Za-z-])"#) { $0[1] + $0[2] }
+    }
+
+    /// Drops hesitation sounds that carry no meaning. A bare "嗯" or "嗯，好的" is an
+    /// answer and stays; 额 is only a sound when punctuation follows (额度, 额外).
+    public static func stripFillers(_ text: String) -> String {
+        var s = replace(text, "呃+[，,、。… ]*") { _ in "" }
+        s = replace(s, "(^|[，。！？,.!?] ?)额+[，,、…]+ *") { $0[1] }
+        s = replace(s, "(^|[，。！？] ?)[嗯唔]+[，,、… ]*(?=[^，。！？,.!?]{6,})") { $0[1] }
+        // "Um, the call" begins with a capital, and so does "The call".
+        s = replace(s, #"(?i)(^|[ ,.?!])((?:(?:um+|uh+|uhm+|erm+)\b(?![-'’])[,.…]* *)+)(\p{L}?)"#) {
+            $0[1] + ($0[2].first!.isUppercase ? $0[3].uppercased() : $0[3])
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Chinese characters, and English words.
+    public static func wordCount(_ text: String) -> Int { SpokenToken.scan(text).count }
+
+    /// Strips a trailing full stop for chat-style messages. Question marks, ellipses, and abbreviations stay.
+    public static func withoutFinalStop(_ text: String) -> String {
+        guard let last = text.last, "。.．".contains(last) else { return text }
+        let rest = text.dropLast()
+        guard let before = rest.last, !"。.．…".contains(before) else { return text }
+        let word = rest.split(whereSeparator: \.isWhitespace).last ?? ""
+        let initials = word.split(separator: ".", omittingEmptySubsequences: false)
+        if last == ".",
+           initials.count > 1 && initials.allSatisfy({ $0.count == 1 && $0.first!.isLetter })
+            || ["etc", "inc", "ltd", "jr"].contains(word.lowercased()) {
+            return text
+        }
+        return String(rest)
+    }
+
+    // MARK: Spacing between Chinese and Latin text
+
+    public static func addSpacing(_ text: String) -> String {
+        var out = ""
+        var previous: Character?
+        for ch in text {
+            if let p = previous, needsSpace(p, ch) { out.append(" ") }
+            out.append(ch)
+            previous = ch
+        }
+        return out
+    }
+
+    static func needsSpace(_ a: Character, _ b: Character) -> Bool {
+        (isHan(a) && isLatinOrDigit(b)) || (isLatinOrDigit(a) && isHan(b)) || (a == "%" && isHan(b))
+    }
+    static func isHan(_ c: Character) -> Bool {
+        guard let v = c.unicodeScalars.first?.value else { return false }
+        return (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v)
+    }
+    private static func isLatinOrDigit(_ c: Character) -> Bool { c.isASCII && (c.isLetter || c.isNumber) }
+
+    // MARK: Spoken numbers
+
+    private static let han = "零〇一二两三四五六七八九十百千"
+    private static let units = "毫秒|微秒|秒|分钟|小时|美元|美金|公里|厘米|毫米|公斤|平米|像素|倍|GB|MB|KB|TB|Gbps|Mbps|ms|px|kg|km|GHz|MHz|Hz|fps|tokens|token|B|G|M|K|k"
+
+    static func convertNumbers(_ text: String) -> String {
+        var s = text
+        s = replace(s, #"(?<![A-Za-z])([GMKT]) B(?![A-Za-z])"#) { "\($0[1])B" }
+        s = replace(s, "百分之([\(han)]++)(?!点?几)(?:点([零〇一二三四五六七八九]++))?+(?![到至、](?!百分之)[\(han)])") { g in
+            guard let n = number(g[1], g[2]) else { return g[0] }
+            return n + "%"
+        }
+        s = replace(s, "(?<![几数点万亿\(han)]|[\(han)][到至、乘])([\(han)]+)(?:点([零〇一二三四五六七八九]+))?(\\s*)(?=(?:\(units))(?![A-Za-z]))") { g in
+            if g[2].isEmpty, g[1].count == 1, g[1] != "十" { return g[0] }
+            guard let n = number(g[1], g[2]) else { return g[0] }
+            return n + g[3]
+        }
+        return s
+    }
+
+    static func number(_ whole: String, _ fraction: String) -> String? {
+        let digits: [Character: Int] = [
+            "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+        ]
+        let scales: [Character: Int] = ["十": 10, "百": 100, "千": 1000]
+        var value = 0
+        if whole.contains(where: { scales[$0] != nil }) {
+            var current: Int?
+            var lastScale = 10_000
+            var sawZero = false
+            for ch in whole {
+                if let scale = scales[ch] {
+                    guard scale < lastScale else { return nil }
+                    value += (current ?? 1) * scale
+                    current = nil
+                    lastScale = scale
+                    sawZero = false
+                } else if let d = digits[ch] {
+                    guard current == nil else { return nil }
+                    if d == 0 { sawZero = true } else { current = d }
+                }
+            }
+            if let c = current { value += lastScale == 10 || sawZero || lastScale == 10_000 ? c : c * lastScale / 10 }
+        } else {
+            guard whole.count != 2, let v = Int(whole.compactMap { digits[$0].map(String.init) }.joined()) else { return nil }
+            value = v
+        }
+        guard !fraction.isEmpty else { return String(value) }
+        return "\(value)." + fraction.compactMap { digits[$0].map(String.init) }.joined()
+    }
+
+    private static func replace(_ s: String, _ pattern: String, _ transform: ([String]) -> String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return s }
+        let ns = s as NSString
+        var out = "", cursor = 0
+        for m in regex.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+            out += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            out += transform((0..<m.numberOfRanges).map {
+                m.range(at: $0).location == NSNotFound ? "" : ns.substring(with: m.range(at: $0))
+            })
+            cursor = m.range.location + m.range.length
+        }
+        return out + ns.substring(from: cursor)
+    }
+}
+
+/// Decides whether a transcript is worth a trip through the language model. Clean speech
+/// is not: skipping it saves latency and avoids unnecessary hallucination risk.
+public enum PolishGate {
+    private static let cues = try! NSRegularExpression(pattern: [
+        #"[呃嗯唔]|(?<![\u4e00-\u9fff])额"#,
+        #"(?i)\b(um+|uh+|er+|you know|i mean)\b"#,
+        #"那个[，,、 ]?那个|就是[，,、 ]?就是|然后[，,、 ]?然后"#,
+        #"就是说|怎么说呢"#,
+        #"(?:就是|那个).{1,20}(?:就是|那个)"#,
+        #"(?<phrase>[\u4e00-\u9fff]{2,6})[，,、 ]?\k<phrase>"#,
+        #"(?<char>[我你他这那在是就要把])\k<char>"#,
+        #"(?i)\b(?<word>\w+(?: \w+)?)[, ]+\k<word>\b"#,
+        #"[零一二两三四五六七八九十]+点(?:[零一二三四五六七八九十]+|半)"#,
+    ].joined(separator: "|"))
+
+    public static func sentences(_ text: String) -> [String] {
+        var out: [String] = []
+        var current = ""
+        let chars = Array(text)
+        for (i, ch) in chars.enumerated() {
+            current.append(ch)
+            let next = i + 1 < chars.count ? chars[i + 1] : nil
+            let ends = "。！？!?\n".contains(ch) ? !(next.map { "。！？!?”」）)".contains($0) } ?? false) : ch == "." && next == " "
+            if ends { out.append(current); current = "" }
+        }
+        if !current.isEmpty { out.append(current) }
+        return out
+    }
+
+    private static let questions = try! NSRegularExpression(pattern:
+        #"[吗么呢谁哪几]|怎|多少|(.)不\1|是否|(?i:^\s*(?:is|are|am|was|were|do|does|did|can|could|will|would|should|shall|have|has|who|what|when|where|which|why|how)\b)"#)
+
+    private static func hit(_ regex: NSRegularExpression, _ text: String) -> Bool {
+        regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+    }
+
+    static func takesBack(_ sentence: String, previous: String) -> Bool {
+        guard let end = previous.last(where: { !$0.isWhitespace }) else { return false }
+        let before = SpokenToken.scan(previous), all = before + SpokenToken.scan(sentence)
+        guard let found = SpokenCorrection.find(in: all).first(where: { $0.marker.lowerBound <= before.count && before.count < $0.marker.upperBound })
+        else { return false }
+        guard "？?".contains(end) else { return true }
+        let said = all[found.marker].map(\.text).joined()
+        let isAnswer = ["不对", "不是", "nono"].contains(said)
+        return said != "不是" && (!hit(questions, previous) || !isAnswer && !found.isLoose)
+    }
+
+    public struct Passage: Equatable {
+        public var spoken: String
+        public var body: String
+        public var needsPolish: Bool
+        public var hasCorrection = false
+    }
+
+    public enum Step: String, CaseIterable, Sendable {
+        case correct
+        case tidy
+    }
+
+    public static func passages(_ text: String) -> [Passage] {
+        var out: [Passage] = []
+        for sentence in sentences(text) {
+            let body = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let last = out.last, takesBack(sentence, previous: last.spoken) {
+                let start = String(last.body.reversed().drop { "。！？!?. ".contains($0) }.reversed())
+                let comma = start.last?.isASCII == true ? ", " : "，"
+                out[out.count - 1] = Passage(spoken: last.spoken + sentence, body: start + comma + body, needsPolish: true)
+            } else {
+                out.append(Passage(spoken: sentence, body: body, needsPolish: needsPolish(body)))
+            }
+        }
+        return out.map { passage in
+            var passage = passage
+            passage.hasCorrection = !SpokenCorrection.find(in: SpokenToken.scan(passage.body)).isEmpty
+            passage.needsPolish = passage.needsPolish || passage.hasCorrection
+            return passage
+        }
+    }
+
+    /// Runs the passages that need it through `model` and validates each answer with `PolishGuard`.
+    public static func tidy(_ text: String, with model: (Step, String) -> String?) -> String {
+        passages(text).map { passage in
+            let spoken = passage.spoken, isJoined = sentences(spoken).count > 1
+            func ask(_ step: Step, _ body: String) -> (text: String, isCorrected: Bool)? {
+                guard let answer = model(step, body), answer != body else { return nil }
+                let verdict = PolishGuard.judge(raw: body, polished: answer)
+                return verdict == .refused ? nil : (answer, verdict == .corrected)
+            }
+            var best: String?
+            if passage.hasCorrection, let answer = ask(.correct, passage.body), answer.isCorrected || !isJoined {
+                best = needsPolish(answer.text) ? ask(.tidy, answer.text)?.text ?? answer.text : answer.text
+            } else if passage.needsPolish, let answer = ask(.tidy, passage.body), answer.isCorrected || !isJoined {
+                best = answer.text
+            } else if isJoined {
+                return sentences(spoken).map { sentence in
+                    let body = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return needsPolish(body) ? ask(.tidy, body).map { replacing(sentence, with: $0.text) } ?? sentence : sentence
+                }.joined()
+            }
+            return best.map { replacing(spoken, with: $0) } ?? spoken
+        }.joined()
+    }
+
+    /// Async variant of `tidy` for calling an async LLM backend.
+    public static func tidyAsync(_ text: String, with model: (Step, String) async -> String?) async -> String {
+        var results: [String] = []
+        for passage in passages(text) {
+            let spoken = passage.spoken, isJoined = sentences(spoken).count > 1
+            func ask(_ step: Step, _ body: String) async -> (text: String, isCorrected: Bool)? {
+                guard let answer = await model(step, body), answer != body else { return nil }
+                let verdict = PolishGuard.judge(raw: body, polished: answer)
+                return verdict == .refused ? nil : (answer, verdict == .corrected)
+            }
+            var best: String?
+            if passage.hasCorrection, let answer = await ask(.correct, passage.body), answer.isCorrected || !isJoined {
+                if needsPolish(answer.text), let tidied = await ask(.tidy, answer.text) {
+                    best = tidied.text
+                } else {
+                    best = answer.text
+                }
+            } else if passage.needsPolish, let answer = await ask(.tidy, passage.body), answer.isCorrected || !isJoined {
+                best = answer.text
+            } else if isJoined {
+                var parts: [String] = []
+                for sentence in sentences(spoken) {
+                    let body = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if needsPolish(body), let tidied = await ask(.tidy, body) {
+                        parts.append(replacing(sentence, with: tidied.text))
+                    } else {
+                        parts.append(sentence)
+                    }
+                }
+                results.append(parts.joined())
+                continue
+            }
+            results.append(best.map { replacing(spoken, with: $0) } ?? spoken)
+        }
+        return results.joined()
+    }
+
+    private static func replacing(_ spoken: String, with text: String) -> String {
+        let lead = spoken.prefix { $0.isWhitespace }, trail = spoken.reversed().prefix { $0.isWhitespace }
+        return lead + text + String(trail.reversed())
+    }
+
+    public static func needsPolish(_ text: String) -> Bool {
+        if text.count > 60 { return true }
+        return cues.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+    }
+}
