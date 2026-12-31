@@ -109,7 +109,12 @@ final class TextPolisher {
         sessionLock.withLock { sessionAnswers.removeAll() }
     }
 
-    func polish(_ text: String, language: String? = nil, completion: @escaping (String) -> Void) {
+    func polish(
+        _ text: String,
+        language: String? = nil,
+        vocabulary: [String] = [],
+        completion: @escaping (String) -> Void
+    ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             completion(text)
@@ -132,7 +137,7 @@ final class TextPolisher {
                 DispatchQueue.main.async { completion(trimmed) }
                 return
             }
-            let guarded = await PolishGate.tidyAsync(trimmed) { step, body in
+            let guarded = await PolishGate.tidyAsync(trimmed, vocabulary: vocabulary) { step, body in
                 let cacheKey = "\(step.rawValue)|\(normalizedLang)|\(body)"
                 if let cached = self.sessionLock.withLock({ self.sessionAnswers[cacheKey] }) {
                     return cached

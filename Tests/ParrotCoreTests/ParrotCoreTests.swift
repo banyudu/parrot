@@ -238,3 +238,112 @@ final class SegmenterAndLoopTests: XCTestCase {
         XCTAssertFalse(LoopDetector.isVocabularyEcho("Hello world", vocabulary: ["Codex", "Swift", "MLX"]))
     }
 }
+
+final class ContextTermsTests: XCTestCase {
+    func testExtractsDomainTermsAndFiltersNoise() {
+        let terms = ContextTerms.extract(
+            appName: "Ghostty",
+            windowTitle: "ponpon-web — FocusTracker.swift — PR #42",
+            nearbyText: "Investigating Higgsfield and fal.ai latency on Qwen3-ASR with commit 4e071ca54660ffeca6b447dfb5ea9859c08488da",
+            limit: 15
+        )
+        XCTAssertTrue(terms.contains("Ghostty"))
+        XCTAssertTrue(terms.contains("ponpon-web"))
+        XCTAssertTrue(terms.contains("FocusTracker"))
+        XCTAssertTrue(terms.contains("Higgsfield"))
+        XCTAssertTrue(terms.contains("fal.ai"))
+        XCTAssertTrue(terms.contains("Qwen3-ASR"))
+        XCTAssertFalse(terms.contains("4e071ca54660ffeca6b447dfb5ea9859c08488da"))
+        XCTAssertFalse(terms.contains("swift"))
+    }
+
+    func testMergeContextPrioritizesDynamicAndDeduplicates() {
+        let merged = ContextTerms.mergeContext(
+            dynamic: ["Higgsfield", "NewRepo", "sunra"],
+            staticVocabulary: ["Sunra", "Kling", "Higgsfield", "Blitz"],
+            maxTotal: 4
+        )
+        XCTAssertEqual(merged, ["Higgsfield", "NewRepo", "sunra", "Kling"])
+    }
+
+    func testExtractNearbySlicesAroundCursor() {
+        let text = String(repeating: "a", count: 500) + "HiggsfieldTarget" + String(repeating: "b", count: 500)
+        let nearby = ContextTerms.extractNearby(fullText: text, cursorUTF16Offset: 508, radius: 40)
+        XCTAssertTrue(nearby.contains("HiggsfieldTarget"))
+        XCTAssertLessThanOrEqual(nearby.count, 85)
+    }
+}
+
+final class VocabularyMatcherTests: XCTestCase {
+    private let vocab = ["Sunra", "Higgsfield", "Claude Code", "fal.ai", "WaveSpeed", "PostHog", "Linear"]
+
+    func testFixesCasingJoiningAndPhoneticMishearings() {
+        XCTAssertEqual(
+            VocabularyMatcher.apply(vocab, to: "我们在用 hicks field 和 sonra 做对比", spacing: true),
+            "我们在用 Higgsfield 和 Sunra 做对比"
+        )
+        XCTAssertEqual(
+            VocabularyMatcher.apply(vocab, to: "打开 cloud code 接 fal ai 和 wave speed", spacing: true),
+            "打开 Claude Code 接 fal.ai 和 WaveSpeed"
+        )
+        XCTAssertEqual(
+            VocabularyMatcher.apply(vocab, to: "看看 posthog 数据", spacing: true),
+            "看看 PostHog 数据"
+        )
+    }
+
+    func testProtectsCommonEnglishWordsAndURLs() {
+        XCTAssertEqual(
+            VocabularyMatcher.apply(vocab, to: "The cloud code looks linear and clean"),
+            "The Claude Code looks linear and clean"
+        )
+        // Standalone "cloud" or "linear" must remain untouched.
+        XCTAssertEqual(
+            VocabularyMatcher.apply(vocab, to: "A cloud moved in a linear path"),
+            "A cloud moved in a linear path"
+        )
+        // URLs must not be mangled.
+        XCTAssertEqual(
+            VocabularyMatcher.apply(vocab, to: "See https://sonra.example.com/hicksfield"),
+            "See https://sonra.example.com/hicksfield"
+        )
+    }
+
+    func testPolishGuardWhitelistsPhoneticVocabularyCorrections() {
+        // Without vocabulary, replacing "hicks field" with "Higgsfield" is refused.
+        XCTAssertEqual(
+            PolishGuard.judge(raw: "呃我们看看 hicks field 吧", polished: "我们看看 Higgsfield 吧。"),
+            .refused
+        )
+        // With vocabulary, phonetic fix into known term is accepted.
+        XCTAssertEqual(
+            PolishGuard.judge(raw: "呃我们看看 hicks field 吧", polished: "我们看看 Higgsfield 吧。", vocabulary: vocab),
+            .tidied
+        )
+        // Hallucinations remain refused even when vocabulary is supplied.
+        XCTAssertEqual(
+            PolishGuard.judge(raw: "嗯日本的首都是哪里", polished: "日本的首都是东京。", vocabulary: vocab),
+            .refused
+        )
+    }
+}
+
+final class EditDiffTests: XCTestCase {
+    func testExtractsEditedSpanAndLearnsCorrection() {
+        let inserted = "我用 Hicks field 做了一个视频"
+        let before = "第一段内容。\n" + inserted + "\n结尾。"
+        let after = "第一段内容。\n我用 Higgsfield 做了一个视频\n结尾。"
+        let edited = EditDiff.extractEditedSegment(inserted: inserted, beforeValue: before, afterValue: after)
+        XCTAssertEqual(edited, "我用 Higgsfield 做了一个视频")
+
+        let lessons = Corrections.learnable(from: inserted, to: edited!, vocabulary: ["Higgsfield"])
+        XCTAssertEqual(lessons, [Correction(heard: "Hicks field", meant: "Higgsfield")])
+    }
+
+    func testIgnoresUnrelatedEditsOutsideInsertedSpan() {
+        let inserted = "测试一下"
+        let before = "前缀：" + inserted
+        let after = "改了前缀：" + inserted
+        XCTAssertNil(EditDiff.extractEditedSegment(inserted: inserted, beforeValue: before, afterValue: after))
+    }
+}

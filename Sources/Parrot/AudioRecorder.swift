@@ -1,6 +1,15 @@
+import AudioToolbox
 import AVFoundation
 import CoreAudio
 import Foundation
+
+struct AudioInputDevice: Identifiable, Hashable, Sendable {
+    let uid: String
+    let name: String
+    let deviceID: AudioDeviceID
+    let isDefault: Bool
+    var id: String { uid }
+}
 
 final class AudioRecorder {
     static let sampleRate: Double = 16_000
@@ -15,6 +24,7 @@ final class AudioRecorder {
     private var activeSampleRate: Double = 0
     private var silentStarts = 0
     private var isReopening = false
+    private var preferredDeviceUID: String?
     private(set) var isRecording = false
     private(set) var level: Float = 0
 
@@ -48,7 +58,7 @@ final class AudioRecorder {
         sampleLock.withLock { accumulatedSamples = restored }
     }
 
-    func start(startupTrace trace: RecordingStartupTrace? = nil) throws {
+    func start(preferredDeviceUID: String? = nil, startupTrace trace: RecordingStartupTrace? = nil) throws {
         guard !isRecording else { return }
 
         sampleLock.lock()
@@ -57,6 +67,8 @@ final class AudioRecorder {
         silentStarts = 0
         isReopening = false
         level = 0
+        let trimmedUID = preferredDeviceUID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.preferredDeviceUID = (trimmedUID?.isEmpty == false) ? trimmedUID : nil
 
         try openEngine(startupTrace: trace)
         isRecording = true
@@ -70,6 +82,28 @@ final class AudioRecorder {
         trace?.mark("Audio engine created")
         let node = eng.inputNode
         trace?.mark("Microphone input node acquired")
+
+        var selectedDeviceID = Self.defaultInputDeviceID()
+        if let targetUID = preferredDeviceUID,
+           let matched = Self.availableInputDevices().first(where: { $0.uid == targetUID }),
+           let audioUnit = node.audioUnit {
+            var devID = matched.deviceID
+            let status = AudioUnitSetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &devID,
+                UInt32(MemoryLayout<AudioDeviceID>.size)
+            )
+            if status == noErr {
+                selectedDeviceID = matched.deviceID
+                trace?.mark("Pinned input device: \(matched.name)")
+            } else {
+                NSLog("[Rec] Failed to pin audio device %@ (OSStatus %d); falling back to default", matched.name, status)
+            }
+        }
+
         let hwFormat = node.outputFormat(forBus: 0)
         trace?.mark("Microphone format read (\(hwFormat.sampleRate) Hz, \(hwFormat.channelCount) channels)")
 
@@ -83,7 +117,7 @@ final class AudioRecorder {
         }
         trace?.mark("Audio converter created")
         converter = conv
-        activeDeviceID = Self.defaultInputDeviceID()
+        activeDeviceID = selectedDeviceID
         activeSampleRate = Self.inputSampleRate(of: activeDeviceID) ?? hwFormat.sampleRate
 
         // These flags are confined to this tap callback, never read on main.
@@ -163,9 +197,15 @@ final class AudioRecorder {
                 let isSilentStall = count == previousCount
                     && self.silentStarts < 3
                     && Date().timeIntervalSince(since) > (1.0 + Double(self.silentStarts))
-                let currentDevice = Self.defaultInputDeviceID()
-                let currentRate = Self.inputSampleRate(of: currentDevice)
-                let deviceChanged = currentDevice != 0 && self.activeDeviceID != 0 && currentDevice != self.activeDeviceID
+                let targetDevice: AudioDeviceID
+                if let pinnedUID = self.preferredDeviceUID {
+                    targetDevice = Self.availableInputDevices().first(where: { $0.uid == pinnedUID })?.deviceID
+                        ?? Self.defaultInputDeviceID()
+                } else {
+                    targetDevice = Self.defaultInputDeviceID()
+                }
+                let currentRate = Self.inputSampleRate(of: targetDevice)
+                let deviceChanged = targetDevice != 0 && self.activeDeviceID != 0 && targetDevice != self.activeDeviceID
                 let rateChanged = currentRate != nil && self.activeSampleRate > 0 && currentRate != self.activeSampleRate
 
                 if isSilentStall || deviceChanged || rateChanged {
@@ -238,6 +278,80 @@ final class AudioRecorder {
     }
 
     // MARK: - CoreAudio device queries
+
+    static func availableInputDevices() -> [AudioInputDevice] {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &dataSize
+        ) == noErr, dataSize > 0 else { return [] }
+
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &dataSize,
+            &deviceIDs
+        ) == noErr else { return [] }
+
+        let defaultID = defaultInputDeviceID()
+        var result: [AudioInputDevice] = []
+        for id in deviceIDs {
+            guard hasInputChannels(deviceID: id),
+                  let uid = stringProperty(deviceID: id, selector: kAudioDevicePropertyDeviceUID),
+                  let name = stringProperty(deviceID: id, selector: kAudioObjectPropertyName) else {
+                continue
+            }
+            result.append(AudioInputDevice(uid: uid, name: name, deviceID: id, isDefault: id == defaultID))
+        }
+        return result.sorted {
+            if $0.isDefault != $1.isDefault { return $0.isDefault }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private static func hasInputChannels(deviceID: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr, size > 0 else {
+            return false
+        }
+        let rawPtr = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawPtr.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, rawPtr) == noErr else {
+            return false
+        }
+        let bufferList = UnsafeMutableAudioBufferListPointer(rawPtr.assumingMemoryBound(to: AudioBufferList.self))
+        return bufferList.contains { $0.mNumberChannels > 0 }
+    }
+
+    private static func stringProperty(deviceID: AudioDeviceID, selector: AudioObjectPropertySelector) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value)
+        guard status == noErr, let cf = value?.takeRetainedValue() else { return nil }
+        return cf as String
+    }
 
     private static func defaultInputDeviceID() -> AudioDeviceID {
         var address = AudioObjectPropertyAddress(

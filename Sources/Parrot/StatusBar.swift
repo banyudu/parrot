@@ -5,6 +5,7 @@ final class StatusBarController {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private weak var delegate: AppDelegate?
     private var statusMenuItem: NSMenuItem!
+    private var currentStatusText = "Initializing..."
 
     init(delegate: AppDelegate) {
         self.delegate = delegate
@@ -19,6 +20,7 @@ final class StatusBarController {
     }
 
     func setStatus(_ text: String) {
+        currentStatusText = text
         statusMenuItem?.title = text
     }
 
@@ -41,12 +43,16 @@ final class StatusBarController {
         guard let delegate else { return }
         let menu = NSMenu()
 
-        statusMenuItem = NSMenuItem(title: "Initializing...", action: nil, keyEquivalent: "")
+        statusMenuItem = NSMenuItem(title: currentStatusText, action: nil, keyEquivalent: "")
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
         menu.addItem(.separator())
 
-        let recItem = NSMenuItem(title: "Toggle Recording", action: #selector(onToggleRecording), keyEquivalent: "")
+        let recItem = NSMenuItem(
+            title: "Toggle Recording (\(delegate.currentConfig.hotkeyDisplayString))",
+            action: #selector(onToggleRecording),
+            keyEquivalent: ""
+        )
         recItem.target = self
         menu.addItem(recItem)
 
@@ -61,19 +67,26 @@ final class StatusBarController {
             menu.addItem(recoverItem)
         }
 
+        if let suggestion = delegate.pendingLearnSuggestion, let first = suggestion.lessons.first {
+            let learnTitle = "💡 Remember: \"\(Self.truncate(first.heard, max: 16))\" → \"\(Self.truncate(first.meant, max: 16))\""
+            let learnItem = NSMenuItem(title: learnTitle, action: #selector(onAcceptPendingLearn), keyEquivalent: "")
+            learnItem.target = self
+            menu.addItem(learnItem)
+        }
+
         if let conflict = delegate.systemShortcutConflict {
             let warnItem = NSMenuItem(title: "⚠ \(conflict)", action: nil, keyEquivalent: "")
             warnItem.isEnabled = false
             menu.addItem(warnItem)
         }
 
-        // Recent History (last 3 inline to copy, rest in submenu with Correct...)
+        // Recent History (last 5 inline to copy; full editor in Settings -> History)
         let history = delegate.currentConfig.history
         if !history.isEmpty {
             menu.addItem(.separator())
-            for entry in history.prefix(3) {
+            for entry in history.prefix(5) {
                 let item = NSMenuItem(
-                    title: "  \(Self.truncate(entry.text, max: 38))",
+                    title: Self.truncate(entry.text, max: 42),
                     action: #selector(onCopyHistory(_:)),
                     keyEquivalent: ""
                 )
@@ -82,36 +95,18 @@ final class StatusBarController {
                 menu.addItem(item)
             }
 
-            let historySub = NSMenu()
-            for entry in history.prefix(20) {
-                let entryMenu = NSMenu()
-                let copyItem = NSMenuItem(title: "Copy", action: #selector(onCopyHistory(_:)), keyEquivalent: "")
-                copyItem.target = self
-                copyItem.representedObject = entry
-                entryMenu.addItem(copyItem)
-
-                let correctItem = NSMenuItem(title: "Correct & Learn...", action: #selector(onCorrectHistory(_:)), keyEquivalent: "")
-                correctItem.target = self
-                correctItem.representedObject = entry
-                entryMenu.addItem(correctItem)
-
-                let row = NSMenuItem(title: Self.truncate(entry.text, max: 44), action: nil, keyEquivalent: "")
-                row.submenu = entryMenu
-                historySub.addItem(row)
-            }
-            historySub.addItem(.separator())
-            let clearItem = NSMenuItem(title: "Clear History", action: #selector(onClearHistory), keyEquivalent: "")
-            clearItem.target = self
-            historySub.addItem(clearItem)
-
-            let moreHistoryItem = NSMenuItem(title: "History & Correct", action: nil, keyEquivalent: "")
-            moreHistoryItem.submenu = historySub
-            menu.addItem(moreHistoryItem)
+            let openHistoryItem = NSMenuItem(
+                title: "History & Correct…",
+                action: #selector(onOpenHistorySettings),
+                keyEquivalent: ""
+            )
+            openHistoryItem.target = self
+            menu.addItem(openHistoryItem)
         }
 
         menu.addItem(.separator())
 
-        // Polish toggle
+        // Quick toggles
         let polishItem = NSMenuItem(
             title: delegate.currentConfig.polishEnabled ? "Polish: On" : "Polish: Off",
             action: #selector(onTogglePolish),
@@ -120,106 +115,41 @@ final class StatusBarController {
         polishItem.target = self
         menu.addItem(polishItem)
 
-        // Polish Model submenu
-        let polishModelMenu = NSMenu()
-        for (label, repoId) in AppConfig.polishModelOptions {
-            let item = NSMenuItem(title: label, action: #selector(onSelectPolishModel(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = repoId
-            item.state = (delegate.currentConfig.polishModel == repoId) ? .on : .off
-            polishModelMenu.addItem(item)
-        }
-        let polishModelItem = NSMenuItem(title: "Polish Model", action: nil, keyEquivalent: "")
-        polishModelItem.submenu = polishModelMenu
-        menu.addItem(polishModelItem)
-
-        // Streaming toggle
         let streamItem = NSMenuItem(
-            title: delegate.currentConfig.streamingEnabled ? "Streaming: On" : "Streaming: Off",
+            title: delegate.currentConfig.streamingEnabled ? "Streaming Preview: On" : "Streaming Preview: Off",
             action: #selector(onToggleStreaming),
             keyEquivalent: ""
         )
         streamItem.target = self
         menu.addItem(streamItem)
 
-        // Formatting submenu
-        let formatMenu = NSMenu()
-        let spacingItem = NSMenuItem(
-            title: "CJK-Latin Spacing",
-            action: #selector(onToggleCJKSpacing),
-            keyEquivalent: ""
-        )
-        spacingItem.target = self
-        spacingItem.state = delegate.currentConfig.cjkLatinSpacing ? .on : .off
-        formatMenu.addItem(spacingItem)
+        let dictTitle = "Dictionary (\(delegate.currentConfig.vocabulary.count) words · \(delegate.currentConfig.corrections.count) rules)…"
+        let dictItem = NSMenuItem(title: dictTitle, action: #selector(onOpenDictionarySettings), keyEquivalent: "")
+        dictItem.target = self
+        menu.addItem(dictItem)
 
-        let stopItem = NSMenuItem(
-            title: "Omit Final Period",
-            action: #selector(onToggleOmitFinalStop),
-            keyEquivalent: ""
-        )
-        stopItem.target = self
-        stopItem.state = delegate.currentConfig.omitFinalStop ? .on : .off
-        formatMenu.addItem(stopItem)
-
-        let voiceTagItem = NSMenuItem(
-            title: "Voice Tag (<voice>)",
-            action: #selector(onToggleVoiceTag),
-            keyEquivalent: ""
-        )
-        voiceTagItem.target = self
-        voiceTagItem.state = delegate.currentConfig.voiceTagEnabled ? .on : .off
-        formatMenu.addItem(voiceTagItem)
-
-        let formatItem = NSMenuItem(title: "Formatting", action: nil, keyEquivalent: "")
-        formatItem.submenu = formatMenu
-        menu.addItem(formatItem)
-
-        // Vocabulary submenu
-        let vocabMenu = NSMenu()
-        let addVocab = NSMenuItem(title: "Add Word...", action: #selector(onAddVocabulary), keyEquivalent: "")
-        addVocab.target = self
-        vocabMenu.addItem(addVocab)
-        if !delegate.currentConfig.vocabulary.isEmpty {
-            vocabMenu.addItem(.separator())
-            for word in delegate.currentConfig.vocabulary {
-                let item = NSMenuItem(title: "Remove \"\(word)\"", action: #selector(onRemoveVocabulary(_:)), keyEquivalent: "")
+        // Microphone submenu
+        let micMenu = NSMenu()
+        let defaultMic = NSMenuItem(title: "System Default", action: #selector(onSelectMicrophone(_:)), keyEquivalent: "")
+        defaultMic.target = self
+        defaultMic.representedObject = ""
+        defaultMic.state = delegate.currentConfig.preferredInputDeviceUID.isEmpty ? .on : .off
+        micMenu.addItem(defaultMic)
+        let devices = AudioRecorder.availableInputDevices()
+        if !devices.isEmpty {
+            micMenu.addItem(.separator())
+            for dev in devices {
+                let suffix = dev.isDefault ? " (Default)" : ""
+                let item = NSMenuItem(title: dev.name + suffix, action: #selector(onSelectMicrophone(_:)), keyEquivalent: "")
                 item.target = self
-                item.representedObject = word
-                vocabMenu.addItem(item)
+                item.representedObject = dev.uid
+                item.state = (delegate.currentConfig.preferredInputDeviceUID == dev.uid) ? .on : .off
+                micMenu.addItem(item)
             }
         }
-        let vocabTitle = delegate.currentConfig.vocabulary.isEmpty
-            ? "Vocabulary"
-            : "Vocabulary (\(delegate.currentConfig.vocabulary.count))"
-        let vocabItem = NSMenuItem(title: vocabTitle, action: nil, keyEquivalent: "")
-        vocabItem.submenu = vocabMenu
-        menu.addItem(vocabItem)
-
-        // Corrections submenu
-        let corrMenu = NSMenu()
-        let addCorr = NSMenuItem(title: "Add Rule...", action: #selector(onAddCorrection), keyEquivalent: "")
-        addCorr.target = self
-        corrMenu.addItem(addCorr)
-        if !delegate.currentConfig.corrections.isEmpty {
-            corrMenu.addItem(.separator())
-            for rule in delegate.currentConfig.corrections {
-                let item = NSMenuItem(
-                    title: "Remove: \(rule.heard) → \(rule.meant)",
-                    action: #selector(onRemoveCorrection(_:)),
-                    keyEquivalent: ""
-                )
-                item.target = self
-                item.representedObject = rule
-                corrMenu.addItem(item)
-            }
-        }
-        let corrTitle = delegate.currentConfig.corrections.isEmpty
-            ? "Corrections"
-            : "Corrections (\(delegate.currentConfig.corrections.count))"
-        let corrItem = NSMenuItem(title: corrTitle, action: nil, keyEquivalent: "")
-        corrItem.submenu = corrMenu
-        menu.addItem(corrItem)
+        let micItem = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
+        micItem.submenu = micMenu
+        menu.addItem(micItem)
 
         // Language submenu
         let langMenu = NSMenu()
@@ -234,30 +164,6 @@ final class StatusBarController {
         let langItem = NSMenuItem(title: "Language", action: nil, keyEquivalent: "")
         langItem.submenu = langMenu
         menu.addItem(langItem)
-
-        // Model submenu
-        let modelMenu = NSMenu()
-        for family in AppConfig.modelFamilies {
-            for variant in family.variants {
-                let label = "\(family.name) (\(variant.name))"
-                let item = NSMenuItem(title: label, action: #selector(onSelectModel(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = variant.repoId
-                item.state = (delegate.currentConfig.model == variant.repoId) ? .on : .off
-                modelMenu.addItem(item)
-            }
-            if family.name != AppConfig.modelFamilies.last?.name {
-                modelMenu.addItem(.separator())
-            }
-        }
-        let modelItem = NSMenuItem(title: "Model", action: nil, keyEquivalent: "")
-        modelItem.submenu = modelMenu
-        menu.addItem(modelItem)
-
-        let hkTitle = "Hotkey: \(delegate.currentConfig.hotkeyDisplayString)"
-        let hkItem = NSMenuItem(title: hkTitle, action: nil, keyEquivalent: "")
-        hkItem.isEnabled = false
-        menu.addItem(hkItem)
 
         let modeMenu = NSMenu()
         let modes: [(String, String)] = [
@@ -278,6 +184,10 @@ final class StatusBarController {
 
         menu.addItem(.separator())
 
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(onOpenSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
         let updateItem = NSMenuItem(title: "Check for Updates...", action: #selector(onCheckForUpdates), keyEquivalent: "")
         updateItem.target = self
         menu.addItem(updateItem)
@@ -292,45 +202,27 @@ final class StatusBarController {
 
     @objc private func onToggleRecording() { delegate?.toggleRecording() }
     @objc private func onRecoverUnfinished() { delegate?.recoverUnfinished() }
+    @objc private func onAcceptPendingLearn() { delegate?.acceptPendingLearnSuggestion() }
     @objc private func onTogglePolish() { delegate?.togglePolish() }
-    @objc private func onSelectPolishModel(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        delegate?.selectPolishModel(id)
-    }
     @objc private func onSelectHotkeyMode(_ sender: NSMenuItem) {
         guard let mode = sender.representedObject as? String else { return }
         delegate?.selectHotkeyMode(mode)
     }
     @objc private func onToggleStreaming() { delegate?.toggleStreaming() }
-    @objc private func onToggleCJKSpacing() { delegate?.toggleCJKSpacing() }
-    @objc private func onToggleOmitFinalStop() { delegate?.toggleOmitFinalStop() }
-    @objc private func onToggleVoiceTag() { delegate?.toggleVoiceTag() }
+    @objc private func onSelectMicrophone(_ sender: NSMenuItem) {
+        guard let uid = sender.representedObject as? String else { return }
+        delegate?.selectMicrophone(uid)
+    }
     @objc private func onCopyHistory(_ sender: NSMenuItem) {
         guard let entry = sender.representedObject as? HistoryEntry else { return }
         delegate?.copyHistoryEntry(entry)
     }
-    @objc private func onCorrectHistory(_ sender: NSMenuItem) {
-        guard let entry = sender.representedObject as? HistoryEntry else { return }
-        delegate?.correctHistoryEntry(entry)
-    }
-    @objc private func onClearHistory() { delegate?.clearHistory() }
-    @objc private func onAddVocabulary() { delegate?.promptAddVocabulary() }
-    @objc private func onRemoveVocabulary(_ sender: NSMenuItem) {
-        guard let word = sender.representedObject as? String else { return }
-        delegate?.removeVocabulary(word)
-    }
-    @objc private func onAddCorrection() { delegate?.promptAddCorrection() }
-    @objc private func onRemoveCorrection(_ sender: NSMenuItem) {
-        guard let rule = sender.representedObject as? Correction else { return }
-        delegate?.removeCorrection(rule)
-    }
+    @objc private func onOpenSettings() { delegate?.openSettings(tab: .general) }
+    @objc private func onOpenHistorySettings() { delegate?.openSettings(tab: .history) }
+    @objc private func onOpenDictionarySettings() { delegate?.openSettings(tab: .dictionary) }
     @objc private func onSelectLanguage(_ sender: NSMenuItem) {
         guard let lang = sender.representedObject as? String else { return }
         delegate?.selectLanguage(lang)
-    }
-    @objc private func onSelectModel(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        delegate?.selectModel(id)
     }
     @objc private func onCheckForUpdates() { AutoUpdater.shared.checkForUpdates() }
     @objc private func onQuit() { NSApp.terminate(nil) }

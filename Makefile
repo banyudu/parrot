@@ -3,7 +3,8 @@
 APP_NAME    = Parrot
 BUILD_DIR   = .build/release
 DEBUG_DIR   = .build/debug
-APP_BUNDLE  = $(APP_NAME).app
+APP_BUNDLE  = .build/$(APP_NAME).app
+INSTALL_APP = /Applications/$(APP_NAME).app
 DIST_DIR    = dist
 DMG_FILE    = $(DIST_DIR)/$(APP_NAME).dmg
 
@@ -78,9 +79,9 @@ dmg:
 	@echo "Built $(DMG_FILE)"
 
 install: build
-	@rm -rf /Applications/$(APP_BUNDLE)
-	@cp -R $(APP_BUNDLE) /Applications/$(APP_BUNDLE)
-	@echo "Installed to /Applications/$(APP_BUNDLE)"
+	@rm -rf "$(INSTALL_APP)" "$(APP_NAME).app"
+	@ditto "$(APP_BUNDLE)" "$(INSTALL_APP)"
+	@echo "Installed to $(INSTALL_APP)"
 
 grant-accessibility:
 	@osascript -e 'tell application "System Events" to log ""' 2>/dev/null && \
@@ -91,7 +92,7 @@ grant-accessibility:
 
 clean:
 	swift package clean
-	@rm -rf "$(APP_BUNDLE)" "$(DIST_DIR)" "$(METALLIB)"
+	@rm -rf "$(APP_BUNDLE)" "$(APP_NAME).app" "$(DIST_DIR)" "$(METALLIB)"
 
 release:
 ifndef VERSION

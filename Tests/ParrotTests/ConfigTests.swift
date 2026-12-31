@@ -34,6 +34,12 @@ final class ConfigTests: XCTestCase {
         XCTAssertTrue(decoded.corrections.isEmpty)
         XCTAssertTrue(decoded.keepHistory)
         XCTAssertTrue(decoded.history.isEmpty)
+        XCTAssertEqual(decoded.preferredInputDeviceUID, "")
+        XCTAssertTrue(decoded.soundFeedbackEnabled)
+        XCTAssertTrue(decoded.contextBiasingEnabled)
+        XCTAssertTrue(decoded.autoLearnEnabled)
+        XCTAssertFalse(decoded.collectTrainingSamples)
+        XCTAssertEqual(decoded.customASRModelPath, "")
     }
 
     func testDefaultConfigUsesSmartMode() {
@@ -41,5 +47,9 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(cfg.tapMode, .smart)
         XCTAssertTrue(cfg.cjkLatinSpacing)
         XCTAssertFalse(cfg.omitFinalStop)
+        XCTAssertTrue(cfg.soundFeedbackEnabled)
+        XCTAssertTrue(cfg.contextBiasingEnabled)
+        XCTAssertTrue(cfg.autoLearnEnabled)
+        XCTAssertFalse(cfg.collectTrainingSamples)
     }
 }

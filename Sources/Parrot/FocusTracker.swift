@@ -3,6 +3,12 @@ import ApplicationServices
 import Carbon
 import ParrotCore
 
+struct AppContextSnapshot: Sendable {
+    let appName: String
+    let windowTitle: String
+    let nearbyText: String
+}
+
 struct FocusTarget {
     let app: NSRunningApplication
     let element: AXUIElement
@@ -151,6 +157,48 @@ final class FocusTracker {
             bundleID: app.bundleIdentifier,
             hasFocusedWindow: hasWindow
         )
+    }
+
+    /// Captures non-sensitive context (app name, window title, text near caret) for dynamic ASR biasing.
+    /// Safe to run off the main thread once `app` and `element` are handed over.
+    static func captureContext(app: NSRunningApplication?, element: AXUIElement?) -> AppContextSnapshot? {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(), let app else { return nil }
+        let appName = app.localizedName ?? ""
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        var windowTitle = ""
+        if let win = attribute(appElement, kAXFocusedWindowAttribute) {
+            windowTitle = (attribute(win as! AXUIElement, kAXTitleAttribute) as? String) ?? ""
+        }
+
+        var nearby = ""
+        if let element, let fullText = readTextValue(of: element) {
+            let cursorOffset = caretUTF16Location(of: element)
+            nearby = ContextTerms.extractNearby(fullText: fullText, cursorUTF16Offset: cursorOffset, radius: 320)
+        }
+        guard !appName.isEmpty || !windowTitle.isEmpty || !nearby.isEmpty else { return nil }
+        return AppContextSnapshot(appName: appName, windowTitle: windowTitle, nearbyText: nearby)
+    }
+
+    /// Reads the text value of an accessible element, refusing password/secure fields.
+    static func readTextValue(of element: AXUIElement) -> String? {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
+        if (attribute(element, kAXSubroleAttribute) as? String) == "AXSecureTextField" {
+            return nil
+        }
+        guard let role = attribute(element, kAXRoleAttribute) as? String,
+              FocusPolicy.textRoles.contains(role) || role == "AXWebArea" || role == "AXGroup" else {
+            return nil
+        }
+        return attribute(element, kAXValueAttribute) as? String
+    }
+
+    private static func caretUTF16Location(of element: AXUIElement) -> Int? {
+        guard let rangeRef = attribute(element, kAXSelectedTextRangeAttribute) else { return nil }
+        var cfRange = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &cfRange), cfRange.location >= 0 else {
+            return nil
+        }
+        return cfRange.location
     }
 
     private static func describe(_ element: AXUIElement) -> FocusSnapshot {

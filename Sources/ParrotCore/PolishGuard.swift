@@ -21,11 +21,11 @@ public enum PolishGuard {
         case corrected
     }
 
-    public static func accepts(raw: String, polished: String) -> Bool {
-        judge(raw: raw, polished: polished) != .refused
+    public static func accepts(raw: String, polished: String, vocabulary: [String] = []) -> Bool {
+        judge(raw: raw, polished: polished, vocabulary: vocabulary) != .refused
     }
 
-    public static func judge(raw: String, polished: String) -> Verdict {
+    public static func judge(raw: String, polished: String, vocabulary: [String] = []) -> Verdict {
         let spoken = SpokenToken.scan(raw)
         let tidied = SpokenToken.scan(polished), a = spoken.map(\.text), b = tidied.map(\.text)
         guard !a.isEmpty, !b.isEmpty else { return a.isEmpty && b.isEmpty ? .tidied : .refused }
@@ -78,6 +78,31 @@ public enum PolishGuard {
         }
 
         if corrections.contains(where: { !$0.isLoose && $0.marker.allSatisfy { !isExplained[$0] } }) { return .refused }
+
+        if !vocabulary.isEmpty {
+            let vocabSet = Set(vocabulary.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+            let vocabCompact = Set(vocabulary.map { $0.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) } }.filter { $0.count >= 3 })
+            var s = 0
+            while s < a.count {
+                guard !isExplained[s] else { s += 1; continue }
+                var e = s
+                while e < a.count, !isExplained[e] { e += 1 }
+                let leftB = partner[..<s].compactMap { $0 }.max() ?? -1
+                let rightB = partner[e...].compactMap { $0 }.min() ?? b.count
+                let bIndices = ((leftB + 1)..<rightB).filter { !isKnown[$0] }
+                if !bIndices.isEmpty && (e - s) <= 3 && bIndices.count <= 3 {
+                    let rawSpan = a[s..<e].joined(separator: " ")
+                    let polSpan = bIndices.map { b[$0] }.joined(separator: " ")
+                    let polCompact = polSpan.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+                    let isVocabTarget = vocabSet.contains(polSpan.lowercased()) || vocabCompact.contains(polCompact)
+                    if isVocabTarget && VocabularyMatcher.isPhoneticMatch(rawSpan, polSpan) {
+                        for idx in s..<e { isExplained[idx] = true }
+                        for j in bIndices { isKnown[j] = true }
+                    }
+                }
+                s = e
+            }
+        }
 
         let letters = Array(raw)
         var loose: [Int] = []

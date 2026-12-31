@@ -10,7 +10,7 @@ macOS menu-bar dictation app (v0.1.2). Records speech via global hotkey, transcr
 
 ```bash
 make dev                       # debug build + run (no app bundle)
-make build                     # release build + codesigned Parrot.app
+make build                     # release build + codesigned .build/Parrot.app
 make build SIGN_IDENTITY=-     # release build, ad-hoc signing (for contributors)
 make dmg                       # release build → dist/Parrot.dmg
 make install                   # build + copy to /Applications
@@ -52,19 +52,26 @@ main.swift → AppDelegate (coordinator)
 | `Sources/ParrotCore/SpokenCorrection.swift` | `struct` | Detects spoken self-corrections (`不对`/`说错了`/`no wait`/`sorry`) |
 | `Sources/ParrotCore/TextNormalizer.swift` | `enum` | CJK-Latin spacing, spoken number conversion, filler stripping, `PolishGate` sentence splitting and gating |
 | `Sources/ParrotCore/Corrections.swift` | `enum` | Deterministic word-boundary replacement and edit-diff correction learning |
+| `Sources/ParrotCore/ContextTerms.swift` | `enum` | Extracts domain terms from app/window/cursor context and merges with static vocabulary |
+| `Sources/ParrotCore/VocabularyMatcher.swift` | `enum` | Conservative phonetic/fuzzy vocabulary matcher and `PolishGuard` whitelist helper |
+| `Sources/ParrotCore/EditDiff.swift` | `enum` | Isolates user-edited dictated span inside a larger text field for post-paste auto-learning |
 | `Sources/ParrotCore/Segmenter.swift` | `struct` | Long-recording silence segmentation (`Segmenter`) and speech/quiet detection (`Loudness`) |
 | `Sources/ParrotCore/LoopDetector.swift` | `enum` | ASR repetition-loop detection/collapse and vocabulary-echo guard |
 | `main.swift` | Entry point | Sets `.accessory` policy, creates AppDelegate, runs app loop |
-| `AppDelegate.swift` | `final class` | Central orchestration, recording state machine, streaming text assembly, idle offload, memory pressure, cancel/recover, batch segmentation |
-| `Config.swift` | `struct AppConfig: Codable` | Backward-compatible user preferences, model/polish catalogues, vocabulary, corrections, history. Persists to `~/.config/parrot/config.json` |
-| `ASRBridge.swift` | `final class` | MLX Audio model lifecycle, 1s silence GPU warmup, streaming & in-memory batch transcription with Qwen3-ASR `context` vocabulary and loop/echo guards |
-| `AudioRecorder.swift` | `final class` | AVAudioEngine tap, hardware→16kHz resampling, CoreAudio hot-plug/sample-rate/silent-stall watchdog |
-| `TextPolisher.swift` | `final class` | MLX LLM lifecycle, `PolishGate` + `PolishGuard`, few-shot `tidy`/`correct` prompts, KV cache prefix reuse, session memoization |
+| `AppDelegate.swift` | `final class` | Central orchestration, HUD-only streaming preview + single atomic delivery, dynamic context biasing, auto-learn & sample hooks, idle offload, cancel/recover |
+| `Config.swift` | `struct AppConfig: Codable` | Backward-compatible user preferences (mic UID, sound cues, dynamic context, auto-learn, sample collection, custom local ASR path, vocabulary, corrections, history) |
+| `ASRBridge.swift` | `final class` | MLX Audio model lifecycle (HuggingFace + custom local Qwen3-ASR directory), 1s silence GPU warmup, streaming & batch transcription with `context` vocabulary |
+| `AudioRecorder.swift` | `final class` | AVAudioEngine tap, CoreAudio input device enumeration & pinning, hardware→16kHz resampling, hot-plug/sample-rate/silent-stall watchdog |
+| `TextPolisher.swift` | `final class` | MLX LLM lifecycle, vocabulary-aware `PolishGate` + `PolishGuard`, few-shot `tidy`/`correct` prompts, KV cache prefix reuse, session memoization |
 | `PasteService.swift` | `enum` (namespace) | `deliver()` via `TextPromise` (`currentHostOnly` + `TransientType`), `pasteAndWatch()`, differential `replaceText()`, self-event tagging |
-| `FocusTracker.swift` | `final class` | AX focus capture with 0.4s timeout, Electron AX wake-up (`prepare()`), `FocusPolicy` resolution, caret/window anchoring |
+| `FocusTracker.swift` | `final class` | AX focus capture with 0.4s timeout, Electron AX wake-up (`prepare()`), `FocusPolicy` resolution, window/cursor context & text-value reading, caret/window anchoring |
 | `HotkeyManager.swift` | `final class` | Dedicated-thread `CGEventTap` with `TapDetector`, `Esc` swallow, Secure Event Input fallback, Carbon/media-key paths, `SystemKeys` conflict detection |
-| `OverlayPanel.swift` | `final class` | Floating NSPanels: indicator (waveform/dot/copied) + text/notice display |
-| `StatusBar.swift` | `final class` | NSStatusItem menu (recover, history & correct, polish model, formatting, vocabulary, corrections, ASR model, hotkey mode) |
+| `OverlayPanel.swift` | `final class` | Unified frosted-glass multi-screen floating HUD: waking/recording waveform+timer/processing/done/copied/error + interactive auto-learn prompt |
+| `StatusBar.swift` | `final class` | Streamlined NSStatusItem menu with preserved status text, recover, pending learn, recent history, mic picker, and Settings… entry |
+| `SettingsWindow.swift` | SwiftUI + `NSWindow` | 4-tab native Settings workbench (General + hotkey recorder + mic + permissions, inline History & Learn, Dictionary/Rules, Models + custom path + LoRA samples) |
+| `SoundFeedback.swift` | `enum` | Subtle non-blocking system sound cues on start/stop/cancel/learn |
+| `EditObserver.swift` | `final class` | 8s post-paste AX edit observer extracting learnable corrections from manual edits |
+| `SampleStore.swift` | `enum` | Opt-in local-only 16kHz WAV + `manifest.jsonl` sample store under `~/.config/parrot/samples/` |
 | `AutoUpdater.swift` | `final class` (singleton) | Checks GitHub releases, verifies `SecRequirement` signer match, in-place DMG/ZIP replacement & relaunch |
 | `ModelMemory.swift` | `enum` | Sets `Memory.cacheLimit` (512 MB) and releases MLX cache + `MLXRandom` + `malloc_zone_pressure_relief` |
 

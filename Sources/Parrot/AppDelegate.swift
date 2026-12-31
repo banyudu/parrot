@@ -20,12 +20,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let asr = ASRBridge()
     private let hotkey = HotkeyManager()
     private let polisher = TextPolisher()
+    private let editObserver = EditObserver()
     private var statusBar: StatusBarController!
+    private var settingsWindowController: SettingsWindowController?
 
     private let focusTracker = FocusTracker()
     private var levelTimer: Timer?
     private var isStreaming = false
-    private var canLiveType = false
     private var isProcessing = false
     private var isStoppingRecording = false
     private var isDelivering = false
@@ -34,10 +35,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var displayedText = ""
     private var confirmedRaw = ""
-    private var polishedPrefix = ""
-    private var lastPolishBoundary = 0
-    private var isPolishing = false
     private var sessionGeneration = 0
+    private var sessionContextTerms: [String] = []
+    private var sessionSamplesForStorage: [Float] = []
 
     // Long-recording segmentation (for non-streaming batch mode)
     private var segmentTask: Task<Void, Never>?
@@ -48,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) var unfinished: UnfinishedDictation?
     private var unfinishedTimer: Timer?
     private let unfinishedRetentionSeconds: TimeInterval = 5 * 60
+    private(set) var pendingLearnSuggestion: EditObserver.Suggestion?
 
     // Memory pressure & idle offload
     private var memoryPressureSource: DispatchSourceMemoryPressure?
@@ -68,6 +69,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         !recorder.isRecording && !isProcessing && !isNextWaiting && unfinished == nil && !PasteService.isLending
     }
 
+    var activeVocabulary: [String] {
+        guard config.contextBiasingEnabled else { return config.vocabulary }
+        return ContextTerms.mergeContext(dynamic: sessionContextTerms, staticVocabulary: config.vocabulary)
+    }
+
+    var asrStatusSummary: String {
+        switch asr.state {
+        case .idle: return "Idle (offloaded)"
+        case .downloading(let pct): return "Downloading… \(Int(pct))%"
+        case .loading: return "Loading…"
+        case .ready: return "Ready — \(config.modelLabel)"
+        case .error(let msg): return "Error: \(msg)"
+        }
+    }
+
+    var polishStatusSummary: String {
+        guard config.polishEnabled else { return "Disabled" }
+        switch polisher.state {
+        case .idle: return "Idle"
+        case .loading: return "Loading…"
+        case .ready: return "Ready"
+        case .error(let msg): return "Error: \(msg)"
+        }
+    }
+
+    private var recordingModeHint: String {
+        switch config.tapMode {
+        case .smart: return "Tap/Hold · Esc"
+        case .toggle: return "Tap stop · Esc"
+        case .hold: return "Release · Esc"
+        }
+    }
+
     var systemShortcutConflict: String? {
         guard !config.hotkeyIsMediaKey, config.hotkeyModifiers == 0 else { return nil }
         let code = UInt16(config.hotkeyKeyCode)
@@ -84,7 +118,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         ModelMemory.configure()
+        installMainEditMenu()
         statusBar = StatusBarController(delegate: self)
+        settingsWindowController = SettingsWindowController(delegate: self)
 
         recorder.onLost = { [weak self] in
             guard let self, self.recorder.isRecording else { return }
@@ -106,16 +142,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .idle:
                 self.statusBar.setStatus("Idle")
                 self.statusBar.setLoading(false)
+                self.settingsWindowController?.refreshIfVisible()
             case .downloading(let pct):
                 self.statusBar.setStatus("Downloading ASR... \(Int(pct))%")
                 self.statusBar.setLoading(true)
+                self.settingsWindowController?.refreshIfVisible()
             case .loading:
                 self.statusBar.setStatus("Loading ASR model...")
                 self.statusBar.setLoading(true)
+                self.settingsWindowController?.refreshIfVisible()
             case .ready:
                 self.updateStatusText()
+                self.settingsWindowController?.refreshIfVisible()
                 if self.pendingRecordingStart && self.recorder.isRecording {
                     self.pendingRecordingStart = false
+                    self.overlay.showRecording(modeHint: self.recordingModeHint)
                     self.activateLiveASR()
                 } else if let pending = self.pendingTranscription {
                     self.pendingTranscription = nil
@@ -126,6 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .error(let msg):
                 self.statusBar.setStatus("ASR error: \(msg)")
                 self.statusBar.setLoading(false)
+                self.settingsWindowController?.refreshIfVisible()
                 if self.pendingRecordingStart {
                     self.pendingRecordingStart = false
                     self.drainBufferAndCleanup()
@@ -138,7 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         preview: Segmenter.join(pending.prefixRaw)
                     )
                     self.finishSession()
-                    self.overlay.showError()
+                    self.overlay.showError("ASR error: \(msg)")
                 }
             }
         }
@@ -156,6 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .idle:
                 break
             }
+            self.settingsWindowController?.refreshIfVisible()
         }
 
         PasteService.ensureAccessibility()
@@ -165,10 +208,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         AutoUpdater.shared.checkOnLaunch()
 
-        asr.start(model: config.model, useHFMirror: config.useHFMirror)
+        asr.start(
+            model: config.model,
+            customModelDirectory: config.effectiveCustomASRDirectory,
+            useHFMirror: config.useHFMirror
+        )
         if config.polishEnabled {
             polisher.loadModel(config.polishModel, useHFMirror: config.useHFMirror)
         }
+    }
+
+    /// Wires standard Cmd+C/V/X/A/Z menu items so text fields inside Settings work in an `.accessory` app.
+    private func installMainEditMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit Parrot", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -186,6 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         unfinishedTimer?.invalidate()
         memoryPressureSource?.cancel()
         segmentTask?.cancel()
+        editObserver.cancel()
         if recorder.isRecording {
             _ = recorder.stopReturningSamples()
         }
@@ -270,9 +342,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func transcribePendingSamples(_ samples: [Float], prefixRaw: [String] = []) {
         isProcessing = true
         syncHotkeyState()
-        overlay.showProcessing()
+        overlay.showProcessing(stage: "Transcribing…")
         let lang = config.language.isEmpty ? nil : config.language
         let gen = sessionGeneration
+        if config.collectTrainingSamples {
+            sessionSamplesForStorage = samples
+        }
         if samples.isEmpty {
             let combined = Segmenter.join(prefixRaw).trimmingCharacters(in: .whitespacesAndNewlines)
             if combined.isEmpty {
@@ -283,7 +358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        asr.transcribe(samples: samples, language: lang, vocabulary: config.vocabulary) { [weak self] result in
+        asr.transcribe(samples: samples, language: lang, vocabulary: activeVocabulary) { [weak self] result in
             guard let self, self.sessionGeneration == gen else { return }
             switch result {
             case .success(let text):
@@ -303,7 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     preview: Segmenter.join(prefixRaw)
                 )
                 self.finishSession()
-                self.overlay.showError()
+                self.overlay.showError("Transcription failed")
             }
         }
     }
@@ -335,10 +410,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !recorder.isRecording else { return }
 
         trace.mark("Recording start on main thread; ASR state=\(asr.state)")
+        editObserver.cancel()
         cancelIdleTimer()
         polisher.forgetSession()
         segmentedSampleOffset = 0
         completedSegments = []
+        sessionContextTerms = []
+        sessionSamplesForStorage = []
         segmentTask?.cancel()
         segmentTask = nil
         isStoppingRecording = false
@@ -347,16 +425,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         focusTracker.capture()
         FocusTracker.prepare()
         trace.mark("Focus captured")
-        canLiveType = (focusTracker.delivery == .insert && !config.copyToClipboard)
         overlay.setAnchor(focusTracker.cursorRect())
         trace.mark("Cursor anchor resolved")
+
+        if config.contextBiasingEnabled {
+            let capturedApp = focusTracker.capturedApp
+            let capturedElement = focusTracker.target?.element
+            let contextGen = sessionGeneration + 1
+            Task.detached(priority: .utility) { [weak self] in
+                guard let snapshot = FocusTracker.captureContext(app: capturedApp, element: capturedElement) else { return }
+                let terms = ContextTerms.extract(
+                    appName: snapshot.appName,
+                    windowTitle: snapshot.windowTitle,
+                    nearbyText: snapshot.nearbyText,
+                    limit: 20
+                )
+                guard !terms.isEmpty else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, self.sessionGeneration == contextGen else { return }
+                    self.sessionContextTerms = terms
+                }
+            }
+        }
 
         let modelReady = asr.state == .ready
 
         if !modelReady {
             switch asr.state {
             case .idle, .error:
-                asr.start(model: config.model, useHFMirror: config.useHFMirror)
+                asr.start(
+                    model: config.model,
+                    customModelDirectory: config.effectiveCustomASRDirectory,
+                    useHFMirror: config.useHFMirror
+                )
             case .loading, .downloading:
                 break
             default:
@@ -370,6 +471,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         do {
             if !modelReady {
+                resetTypingState(clearFocus: false)
                 pendingRecordingStart = true
                 bufferLock.lock()
                 preloadAudioBuffer.removeAll()
@@ -406,9 +508,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             trace.mark("Audio routing and streaming setup complete")
 
-            try recorder.start(startupTrace: trace)
+            try recorder.start(preferredDeviceUID: config.preferredInputDeviceUID, startupTrace: trace)
             trace.mark("Microphone startup complete")
-            overlay.showRecording(startupTrace: trace)
+            SoundFeedback.play(.start, enabled: config.soundFeedbackEnabled)
+            if modelReady {
+                overlay.showRecording(modeHint: recordingModeHint, startupTrace: trace)
+            } else {
+                overlay.showWakingModel("Waking model… (listening)")
+            }
             trace.mark("Recording overlay ordered front")
             statusBar.setRecording(true)
             startLevelFeed(startupTrace: trace)
@@ -420,7 +527,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             trace.mark("Recording startup finished")
         } catch {
             trace.mark("Recording startup failed")
-            overlay.showError()
+            overlay.showError("Microphone unavailable")
             pendingRecordingStart = false
             syncHotkeyState()
             NSLog("[Rec] %@", error.localizedDescription)
@@ -469,7 +576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func transcribeSamplesAsync(_ samples: [Float]) async -> String {
         let lang = config.language.isEmpty ? nil : config.language
-        let vocab = config.vocabulary
+        let vocab = activeVocabulary
         return await withCheckedContinuation { cont in
             asr.transcribe(samples: samples, language: lang, vocabulary: vocab) { result in
                 switch result {
@@ -485,88 +592,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return TextNormalizer.stripFillers(text)
         }
         let lang = config.language.isEmpty ? nil : config.language
+        let vocab = activeVocabulary
         return await withCheckedContinuation { cont in
-            polisher.polish(text, language: lang) { polished in
+            polisher.polish(text, language: lang, vocabulary: vocab) { polished in
                 cont.resume(returning: polished)
             }
         }
     }
 
-    // MARK: - Streaming text
+    // MARK: - Streaming HUD preview (never mutates target input field mid-speech)
 
     private func handleStreamUpdate(confirmed: String, provisional: String) {
         confirmedRaw = confirmed
-        let desired = buildDisplayText(provisional: provisional)
+        let desired = (confirmed + provisional).trimmingCharacters(in: .whitespacesAndNewlines)
         if desired != displayedText {
-            if canLiveType {
-                if PasteService.replaceText(from: displayedText, to: desired, focusTarget: focusTracker.target) {
-                    displayedText = desired
-                }
-            } else {
-                displayedText = desired
-                overlay.updateText(desired, provisional: "")
-            }
-        }
-        trySentencePolish()
-    }
-
-    private func buildDisplayText(provisional: String) -> String {
-        let unpolished = String(confirmedRaw.dropFirst(lastPolishBoundary))
-        return polishedPrefix + unpolished + provisional
-    }
-
-    private static let sentenceEnders: CharacterSet = {
-        var cs = CharacterSet()
-        for s in [".", "!", "?", "。", "！", "？", "\n"] {
-            cs.insert(s.unicodeScalars.first!)
-        }
-        return cs
-    }()
-
-    private func trySentencePolish() {
-        guard config.polishEnabled, polisher.state == .ready, !isPolishing else { return }
-
-        let unpolished = String(confirmedRaw.dropFirst(lastPolishBoundary))
-        guard let lastEnd = unpolished.rangeOfCharacter(from: Self.sentenceEnders, options: .backwards) else { return }
-        let sentenceEnd = unpolished.distance(from: unpolished.startIndex, to: lastEnd.upperBound)
-        guard sentenceEnd > 0 else { return }
-
-        let toPolish = String(unpolished.prefix(sentenceEnd))
-        let boundary = lastPolishBoundary + sentenceEnd
-        isPolishing = true
-        let gen = sessionGeneration
-
-        let lang = config.language.isEmpty ? nil : config.language
-        polisher.polish(toPolish, language: lang) { [weak self] polished in
-            guard let self else { return }
-            self.isPolishing = false
-            guard self.sessionGeneration == gen else { return }
-
-            let oldDisplay = self.displayedText
-            let nextPolishedPrefix = self.polishedPrefix + polished
-            let remaining = String(self.confirmedRaw.dropFirst(boundary))
-            let newDisplay = nextPolishedPrefix + remaining
-            if newDisplay != oldDisplay {
-                if self.canLiveType {
-                    if PasteService.replaceText(from: oldDisplay, to: newDisplay, focusTarget: self.focusTracker.target) {
-                        self.polishedPrefix = nextPolishedPrefix
-                        self.lastPolishBoundary = boundary
-                        self.displayedText = newDisplay
-                    } else {
-                        return
-                    }
-                } else {
-                    self.polishedPrefix = nextPolishedPrefix
-                    self.lastPolishBoundary = boundary
-                    self.displayedText = newDisplay
-                    self.overlay.updateText(newDisplay, provisional: "")
-                }
-            } else {
-                self.polishedPrefix = nextPolishedPrefix
-                self.lastPolishBoundary = boundary
-            }
-
-            self.trySentencePolish()
+            displayedText = desired
+            overlay.updateText(confirmed, provisional: provisional)
         }
     }
 
@@ -591,6 +632,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         abortCurrentSession(saveUnfinished: true)
+        SoundFeedback.play(.cancel, enabled: config.soundFeedbackEnabled)
         overlay.showNotice("Cancelled (recover from menu bar)", duration: 1.8)
     }
 
@@ -628,17 +670,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
 
-        if canLiveType && !displayedText.isEmpty {
-            PasteService.deleteBackward(count: displayedText.count, focusTarget: focusTracker.target)
-        }
-
         isProcessing = false
         isStoppingRecording = false
         isDelivering = false
         isStreaming = false
-        canLiveType = false
         completedSegments = []
         segmentedSampleOffset = 0
+        sessionSamplesForStorage = []
         resetTypingState()
         overlay.hide()
         syncHotkeyState()
@@ -684,20 +722,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         polisher.forgetSession()
         focusTracker.capture()
         FocusTracker.prepare()
-        canLiveType = false
         overlay.setAnchor(focusTracker.cursorRect())
         isProcessing = true
         syncHotkeyState()
-        overlay.showProcessing()
+        overlay.showProcessing(stage: "Recovering…")
+        if config.collectTrainingSamples {
+            sessionSamplesForStorage = saved.samples
+        }
 
         sessionGeneration += 1
         let gen = sessionGeneration
 
         if asr.state != .ready {
             if case .idle = asr.state {
-                asr.start(model: config.model, useHFMirror: config.useHFMirror)
+                asr.start(
+                    model: config.model,
+                    customModelDirectory: config.effectiveCustomASRDirectory,
+                    useHFMirror: config.useHFMirror
+                )
             } else if case .error = asr.state {
-                asr.start(model: config.model, useHFMirror: config.useHFMirror)
+                asr.start(
+                    model: config.model,
+                    customModelDirectory: config.effectiveCustomASRDirectory,
+                    useHFMirror: config.useHFMirror
+                )
             }
             if config.polishEnabled && polisher.state == .idle {
                 polisher.loadModel(config.polishModel, useHFMirror: config.useHFMirror)
@@ -734,7 +782,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         maxDurationTimer = nil
         stopLevelFeed()
         statusBar.setRecording(false)
-        overlay.showProcessing()
+        SoundFeedback.play(.stop, enabled: config.soundFeedbackEnabled)
+        overlay.showProcessing(stage: "Transcribing…")
         isProcessing = true
         syncHotkeyState()
 
@@ -754,6 +803,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let allSamples = recorder.stopReturningSamples()
         let runningSegmentTask = segmentTask
         segmentTask = nil
+        if config.collectTrainingSamples {
+            sessionSamplesForStorage = allSamples
+        }
 
         let wasBuffering = pendingRecordingStart
         pendingRecordingStart = false
@@ -771,20 +823,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             let lang = config.language.isEmpty ? nil : config.language
             let gen = sessionGeneration
-            asr.transcribe(samples: allSamples, language: lang, vocabulary: config.vocabulary) { [weak self] result in
+            asr.transcribe(samples: allSamples, language: lang, vocabulary: activeVocabulary) { [weak self] result in
                 guard let self, self.sessionGeneration == gen else { return }
                 switch result {
                 case .success(let text):
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     self.confirmedRaw = trimmed
-                    self.finishWithText(trimmed)
+                    if trimmed.isEmpty {
+                        self.overlay.hide()
+                        self.finishSession()
+                    } else {
+                        self.polishAndDeliver(raw: trimmed, generation: gen)
+                    }
                 case .failure:
                     self.keepUnfinished(samples: allSamples, completedRaw: [], completedPolished: [], preview: self.displayedText)
-                    if self.canLiveType && !self.displayedText.isEmpty {
-                        PasteService.deleteBackward(count: self.displayedText.count, focusTarget: self.focusTracker.target)
-                    }
                     self.finishSession()
-                    self.overlay.showError()
+                    self.overlay.showError("Transcription failed")
                 }
             }
         } else if wasBuffering || asr.state != .ready {
@@ -822,9 +876,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func polishAndDeliver(raw: String, generation gen: Int) {
         let rawNormalized = formatBase(raw)
+        let vocab = activeVocabulary
         if config.polishEnabled && polisher.state == .ready {
             let lang = config.language.isEmpty ? nil : config.language
-            polisher.polish(raw, language: lang) { [weak self] polished in
+            if PolishGate.passages(raw).contains(where: \.needsPolish) {
+                overlay.showProcessing(stage: "Polishing…")
+            }
+            polisher.polish(raw, language: lang, vocabulary: vocab) { [weak self] polished in
                 guard let self, self.sessionGeneration == gen else { return }
                 let finalText = self.formatOutput(polished)
                 self.deliverFinal(finalText: finalText, rawText: rawNormalized, generation: gen)
@@ -835,79 +893,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func finishWithText(_ text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if trimmed.isEmpty {
-            if canLiveType && !displayedText.isEmpty {
-                PasteService.deleteBackward(count: displayedText.count, focusTarget: focusTracker.target)
-            }
-            finishSession()
-            overlay.hide()
-            return
-        }
-
-        let gen = sessionGeneration
-
-        let lang = config.language.isEmpty ? nil : config.language
-        let rawNormalized = formatBase(trimmed)
-
-        if !canLiveType || displayedText.isEmpty {
-            polishAndDeliver(raw: trimmed, generation: gen)
-            return
-        }
-
-        if config.polishEnabled && polisher.state == .ready {
-            let interim = formatOutput(trimmed)
-            if PasteService.replaceText(from: displayedText, to: interim, focusTarget: focusTracker.target) {
-                displayedText = interim
-            }
-            polisher.polish(trimmed, language: lang) { [weak self] polished in
-                guard let self, self.sessionGeneration == gen else { return }
-                let finalText = self.formatOutput(polished)
-                let output = self.wrapInVoiceTag(finalText, raw: rawNormalized)
-                self.config.remember(text: finalText, raw: rawNormalized)
-                self.statusBar.rebuildMenu()
-                self.isDelivering = true
-                self.syncHotkeyState()
-                if PasteService.replaceText(from: self.displayedText, to: output, focusTarget: self.focusTracker.target) {
-                    self.displayedText = output
-                    self.overlay.showDone()
-                } else {
-                    PasteService.copyLocal(output)
-                    self.overlay.showCopied(finalText)
-                }
-                self.finishSession()
-            }
-        } else {
-            let finalText = formatOutput(TextNormalizer.stripFillers(trimmed))
-            let output = wrapInVoiceTag(finalText, raw: rawNormalized)
-            config.remember(text: finalText, raw: rawNormalized)
-            statusBar.rebuildMenu()
-            isDelivering = true
-            syncHotkeyState()
-            if PasteService.replaceText(from: displayedText, to: output, focusTarget: focusTracker.target) {
-                displayedText = output
-                overlay.showDone()
-            } else {
-                PasteService.copyLocal(output)
-                overlay.showCopied(finalText)
-            }
-            finishSession()
-        }
-    }
-
     private func deliverFinal(finalText: String, rawText: String, generation gen: Int) {
         guard !finalText.isEmpty else {
             overlay.hide()
             finishSession()
             return
         }
-        config.remember(text: finalText, raw: rawText)
+        let entry = config.remember(text: finalText, raw: rawText)
+        let vocabForSession = activeVocabulary
+        if config.collectTrainingSamples, let entry, !sessionSamplesForStorage.isEmpty {
+            SampleStore.saveSample(
+                id: entry.id,
+                samples: sessionSamplesForStorage,
+                raw: rawText,
+                text: finalText,
+                language: config.language,
+                vocabulary: vocabForSession
+            )
+        }
         statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
         let output = wrapInVoiceTag(finalText, raw: rawText)
         let delivery = focusTracker.resolveDelivery()
         let target = focusTracker.target
+        let shouldAutoLearn = config.autoLearnEnabled && !config.voiceTagEnabled
 
         isDelivering = true
         syncHotkeyState()
@@ -920,12 +929,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, self.sessionGeneration == gen else { return }
             switch outcome {
             case .inserted:
-                self.overlay.showDone()
+                self.overlay.showDone(finalText)
+                if shouldAutoLearn {
+                    self.editObserver.observe(
+                        inserted: output,
+                        raw: rawText,
+                        historyID: entry?.id,
+                        target: target,
+                        knownCorrections: self.config.corrections,
+                        vocabulary: vocabForSession
+                    ) { [weak self] suggestion in
+                        self?.handleAutoLearnSuggestion(suggestion)
+                    }
+                }
             case .copied:
                 self.overlay.showCopied(finalText)
             }
             self.finishSession()
         }
+    }
+
+    private func handleAutoLearnSuggestion(_ suggestion: EditObserver.Suggestion) {
+        guard !recorder.isRecording, !isProcessing else { return }
+        pendingLearnSuggestion = suggestion
+        statusBar.rebuildMenu()
+        let summary = suggestion.lessons
+            .map { "\"\($0.heard)\" → \"\($0.meant)\"" }
+            .joined(separator: "  ·  ")
+        overlay.showLearnPrompt(
+            summary: summary,
+            duration: 8.5,
+            onRemember: { [weak self] in
+                self?.acceptPendingLearnSuggestion()
+            },
+            onDismiss: { [weak self] in
+                self?.pendingLearnSuggestion = nil
+                self?.statusBar.rebuildMenu()
+            }
+        )
+    }
+
+    func acceptPendingLearnSuggestion() {
+        guard let suggestion = pendingLearnSuggestion else { return }
+        pendingLearnSuggestion = nil
+        rememberCorrections(suggestion.lessons)
+        if let id = suggestion.historyID {
+            config.updateHistory(id: id, text: suggestion.editedText)
+            if config.collectTrainingSamples {
+                SampleStore.markVerified(id: id, correctedText: suggestion.editedText)
+            }
+        }
+        SoundFeedback.play(.learned, enabled: config.soundFeedbackEnabled)
+        statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
+        overlay.showNotice("Learned \(suggestion.lessons.count) correction\(suggestion.lessons.count > 1 ? "s" : "")", duration: 1.6)
     }
 
     private func finishSession() {
@@ -935,9 +992,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         isStoppingRecording = false
         isDelivering = false
         isStreaming = false
-        canLiveType = false
         completedSegments = []
         segmentedSampleOffset = 0
+        sessionSamplesForStorage = []
         polisher.forgetSession()
         resetTypingState()
         syncHotkeyState()
@@ -957,6 +1014,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func formatOutput(_ text: String) -> String {
         var result = TextNormalizer.normalize(text, spacing: config.cjkLatinSpacing)
+        result = VocabularyMatcher.apply(activeVocabulary, to: result, spacing: config.cjkLatinSpacing)
         result = Corrections.apply(config.corrections, to: result, spacing: config.cjkLatinSpacing)
         if config.omitFinalStop {
             result = TextNormalizer.withoutFinalStop(result)
@@ -972,10 +1030,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sessionGeneration += 1
         displayedText = ""
         confirmedRaw = ""
-        polishedPrefix = ""
-        lastPolishBoundary = 0
-        isPolishing = false
         if clearFocus {
+            sessionContextTerms = []
             focusTracker.clear()
             overlay.setAnchor(nil)
         }
@@ -1004,6 +1060,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Model
 
+    func openSettings(tab: SettingsTab = .general) {
+        settingsWindowController?.show(tab: tab)
+    }
+
     func selectModel(_ modelID: String) {
         guard modelID != config.model else { return }
         config.model = modelID
@@ -1012,8 +1072,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             config.modelVariants[family.name] = variant
         }
         config.save()
-        asr.reload(model: modelID, useHFMirror: config.useHFMirror)
+        asr.reload(
+            model: modelID,
+            customModelDirectory: config.effectiveCustomASRDirectory,
+            useHFMirror: config.useHFMirror
+        )
         statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
+    }
+
+    func setCustomASRModelPath(_ path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != config.customASRModelPath else { return }
+        config.customASRModelPath = trimmed
+        config.save()
+        asr.reload(
+            model: config.model,
+            customModelDirectory: config.effectiveCustomASRDirectory,
+            useHFMirror: config.useHFMirror
+        )
+        statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
+    }
+
+    func setUseHFMirror(_ enabled: Bool) {
+        guard config.useHFMirror != enabled else { return }
+        config.useHFMirror = enabled
+        config.save()
+        settingsWindowController?.refreshIfVisible()
+    }
+
+    func setCollectTrainingSamples(_ enabled: Bool) {
+        guard config.collectTrainingSamples != enabled else { return }
+        config.collectTrainingSamples = enabled
+        config.save()
+        settingsWindowController?.refreshIfVisible()
     }
 
     // MARK: - Polish
@@ -1028,6 +1121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         statusBar.rebuildMenu()
         updateStatusText()
+        settingsWindowController?.refreshIfVisible()
     }
 
     func selectPolishModel(_ modelID: String) {
@@ -1040,6 +1134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         statusBar.rebuildMenu()
         updateStatusText()
+        settingsWindowController?.refreshIfVisible()
     }
 
     private func updateStatusText() {
@@ -1102,6 +1197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.language = lang
         config.save()
         statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
     }
 
     // MARK: - Streaming
@@ -1110,9 +1206,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.streamingEnabled.toggle()
         config.save()
         statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
     }
 
-    // MARK: - Hotkey mode
+    // MARK: - Hotkey mode & Audio/UX preferences
+
+    func updateHotkey(keyCode: Int, modifiers: Int, isMediaKey: Bool) {
+        config.hotkeyKeyCode = keyCode
+        config.hotkeyModifiers = modifiers
+        config.hotkeyIsMediaKey = isMediaKey
+        config.save()
+        hotkey.unregister()
+        bindHotkey()
+        statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
+    }
+
+    func selectMicrophone(_ uid: String) {
+        guard config.preferredInputDeviceUID != uid else { return }
+        config.preferredInputDeviceUID = uid
+        config.save()
+        statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
+    }
+
+    func setIdleOffloadMinutes(_ minutes: Int) {
+        guard config.idleOffloadMinutes != minutes else { return }
+        config.idleOffloadMinutes = minutes
+        config.save()
+        resetIdleTimer()
+        settingsWindowController?.refreshIfVisible()
+    }
+
+    func setSoundFeedback(_ enabled: Bool) {
+        guard config.soundFeedbackEnabled != enabled else { return }
+        config.soundFeedbackEnabled = enabled
+        config.save()
+        settingsWindowController?.refreshIfVisible()
+    }
+
+    func setContextBiasing(_ enabled: Bool) {
+        guard config.contextBiasingEnabled != enabled else { return }
+        config.contextBiasingEnabled = enabled
+        config.save()
+        settingsWindowController?.refreshIfVisible()
+    }
+
+    func setAutoLearn(_ enabled: Bool) {
+        guard config.autoLearnEnabled != enabled else { return }
+        config.autoLearnEnabled = enabled
+        config.save()
+        if !enabled {
+            editObserver.cancel()
+            pendingLearnSuggestion = nil
+            statusBar.rebuildMenu()
+        }
+        settingsWindowController?.refreshIfVisible()
+    }
+
+    func setCopyToClipboard(_ enabled: Bool) {
+        guard config.copyToClipboard != enabled else { return }
+        config.copyToClipboard = enabled
+        config.save()
+        settingsWindowController?.refreshIfVisible()
+    }
 
     func selectHotkeyMode(_ mode: String) {
         guard config.hotkeyMode != mode else { return }
@@ -1121,6 +1278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkey.unregister()
         bindHotkey()
         statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
     }
 
     func toggleHotkeyMode() {
@@ -1139,23 +1297,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.cjkLatinSpacing.toggle()
         config.save()
         statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
     }
 
     func toggleOmitFinalStop() {
         config.omitFinalStop.toggle()
         config.save()
         statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
     }
 
     func toggleVoiceTag() {
         config.voiceTagEnabled.toggle()
         config.save()
         statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
     }
 
     func copyHistoryEntry(_ entry: HistoryEntry) {
         PasteService.copyLocal(entry.text)
         overlay.showNotice("Copied to clipboard", duration: 1.5)
+    }
+
+    func saveEditedHistoryEntry(_ entry: HistoryEntry, editedText: String) -> [Correction] {
+        let edited = editedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !edited.isEmpty else { return [] }
+        config.updateHistory(id: entry.id, text: edited)
+        if config.collectTrainingSamples {
+            SampleStore.markVerified(id: entry.id, correctedText: edited)
+        }
+        PasteService.copyLocal(edited)
+        statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
+
+        return Corrections.learnable(
+            from: entry.text,
+            to: edited,
+            raw: entry.raw,
+            known: config.corrections,
+            vocabulary: config.vocabulary
+        )
+    }
+
+    func addVocabularyWords(_ words: [String]) {
+        for word in words {
+            config.addVocabulary(word)
+        }
+        statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
+    }
+
+    func rememberCorrections(_ lessons: [Correction]) {
+        for lesson in lessons {
+            config.addCorrection(lesson)
+            let meant = lesson.meant.trimmingCharacters(in: .whitespacesAndNewlines)
+            if meant.count >= 3 && meant.contains(where: { $0.isASCII && $0.isLetter }) {
+                config.addVocabulary(meant)
+            }
+        }
+        statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
     }
 
     func correctHistoryEntry(_ entry: HistoryEntry) {
@@ -1199,10 +1400,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         confirm.addButton(withTitle: "Remember")
         confirm.addButton(withTitle: "Just This Once")
         if confirm.runModal() == .alertFirstButtonReturn {
-            for lesson in lessons {
-                config.addCorrection(lesson)
-            }
-            statusBar.rebuildMenu()
+            rememberCorrections(lessons)
         }
     }
 
@@ -1210,6 +1408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.history.removeAll()
         config.save()
         statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
     }
 
     func promptAddVocabulary() {
@@ -1235,6 +1434,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func removeVocabulary(_ word: String) {
         config.removeVocabulary(word)
         statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
     }
 
     func promptAddCorrection() {
@@ -1267,6 +1467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func removeCorrection(_ rule: Correction) {
         config.removeCorrection(rule)
         statusBar.rebuildMenu()
+        settingsWindowController?.refreshIfVisible()
     }
 
     private func wrapInVoiceTag(_ text: String, raw: String? = nil) -> String {

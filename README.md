@@ -7,12 +7,15 @@ Parrot lives in your menu bar, records speech via a global hotkey, transcribes i
 ## Features
 
 - **100% on-device** — no network required, no data leaves your machine
-- **Real-time streaming** — see transcription appear as you speak
-- **Guarded LLM polish** — few-shot `tidy` + self-correction prompts with KV cache prefix reuse, `PolishGate` fast-path skipping, and deterministic `PolishGuard` rollback against hallucinations
+- **Clean HUD streaming preview** — frosted-glass multi-screen HUD shows live transcription, waveform, elapsed time, and model wake/processing stages without flickering or mutating your active text box mid-speech
+- **Guarded LLM polish** — few-shot `tidy` + self-correction prompts with KV cache prefix reuse, `PolishGate` fast-path skipping, and vocabulary-aware `PolishGuard` rollback against hallucinations
 - **Interference-aware smart hotkey** — hybrid tap-to-toggle + hold push-to-talk (plus dedicated Toggle / Hold modes), rejects modifier chords like `⌘C`/`⌘V`, supports `Esc` cancel with 5-minute recovery
 - **Focus-aware delivery & clipboard safety** — never pastes into password fields, keeps Universal Clipboard / clipboard managers clean via `TextPromise`, restores previous clipboard only after the target app reads it
-- **Vocabulary & self-learning corrections** — bias Qwen3-ASR with custom terms, browse recent history, and edit mistakes to learn deterministic replacement rules
-- **Long-recording segmentation & mic resilience** — automatic silence-based chunking in batch mode, CoreAudio hot-plug/stall recovery, and memory-pressure model offloading
+- **Dynamic context + phonetic vocabulary matching** — extracts domain terms from the active app, window title, and cursor neighborhood for Qwen3-ASR context biasing, plus conservative phonetic/fuzzy matching for misheard proper nouns
+- **Auto-learn from edits** — watches manual corrections within 8 seconds after paste and offers one-click rule learning right in the HUD
+- **Native Settings workbench** — visual hotkey recorder, pinned microphone selection (avoiding Bluetooth HFP quality drops), inline History editing, Dictionary & Rules management, and Models/Permissions status
+- **Optional personal LoRA fine-tuning** — opt-in local-only sample collector (`~/.config/parrot/samples/`), custom local Qwen3-ASR model directory loader, and `scripts/finetune_lora.py`
+- **Long-recording segmentation & mic resilience** — automatic silence-based chunking in batch mode, CoreAudio hot-plug/stall recovery, subtle sound cues, and memory-pressure model offloading
 - **Multiple ASR models** — choose from Qwen3-ASR, Parakeet-TDT, or Voxtral-Mini
 - **Multilingual** — supports English, Chinese, and auto-detection
 - **Menu bar app** — lightweight, stays out of your way
@@ -67,16 +70,22 @@ make install                  # copies to /Applications
 
 ### Configuration
 
-Settings are stored at `~/.config/parrot/config.json` and can be edited directly or changed via the menu bar.
+Settings are stored at `~/.config/parrot/config.json` and can be edited via **Settings… (⌘,)**, the menu bar, or directly in JSON.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `model` | `Qwen3-ASR-1.7B-bf16` | ASR model to use |
+| `customASRModelPath` | `""` | Optional local MLX Qwen3-ASR directory (e.g. LoRA fine-tuned) |
 | `hotkeyKeyCode` | `0x36` (Right Cmd) | Hotkey key code |
 | `hotkeyMode` | `smart` | `smart`, `toggle`, or `hold` |
+| `preferredInputDeviceUID` | `""` | Pin a specific CoreAudio microphone UID (empty = System Default) |
+| `soundFeedbackEnabled` | `true` | Play subtle audio cues on start / stop / cancel / learn |
+| `contextBiasingEnabled` | `true` | Dynamically extract app/window/cursor terms into ASR context |
+| `autoLearnEnabled` | `true` | Watch manual edits for 8s after paste and propose correction rules |
+| `collectTrainingSamples` | `false` | Opt-in local-only 16kHz WAV + `manifest.jsonl` sample collection for LoRA |
 | `polishEnabled` | `true` | Enable LLM text polishing |
 | `polishModel` | `Qwen3-4B-4bit` | LLM model for polishing (`Qwen3-4B-4bit` or `Qwen3.5-2B-4bit`) |
-| `streamingEnabled` | `true` | Enable real-time streaming |
+| `streamingEnabled` | `true` | Enable live streaming preview in the HUD |
 | `idleOffloadMinutes` | `5` | Minutes before offloading models (0 = never) |
 | `language` | `""` (auto) | Force language: `en`, `zh`, or `""` |
 | `copyToClipboard` | `false` | Copy result to clipboard instead of typing |

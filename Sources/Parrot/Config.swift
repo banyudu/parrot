@@ -26,6 +26,12 @@ struct AppConfig: Codable {
     var copyToClipboard: Bool = false
     var useHFMirror: Bool = AppConfig.defaultUseHFMirror
     var modelVariants: [String: String] = [:]
+    var preferredInputDeviceUID: String = ""   // empty = system default microphone
+    var soundFeedbackEnabled: Bool = true
+    var contextBiasingEnabled: Bool = true
+    var autoLearnEnabled: Bool = true
+    var collectTrainingSamples: Bool = false
+    var customASRModelPath: String = ""        // optional local Qwen3-ASR directory (e.g. LoRA fine-tuned)
 
     // Polish settings
     var polishEnabled: Bool = true
@@ -68,6 +74,12 @@ struct AppConfig: Codable {
         copyToClipboard = try c.decodeIfPresent(Bool.self, forKey: .copyToClipboard) ?? defaults.copyToClipboard
         useHFMirror = try c.decodeIfPresent(Bool.self, forKey: .useHFMirror) ?? defaults.useHFMirror
         modelVariants = try c.decodeIfPresent([String: String].self, forKey: .modelVariants) ?? defaults.modelVariants
+        preferredInputDeviceUID = try c.decodeIfPresent(String.self, forKey: .preferredInputDeviceUID) ?? defaults.preferredInputDeviceUID
+        soundFeedbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundFeedbackEnabled) ?? defaults.soundFeedbackEnabled
+        contextBiasingEnabled = try c.decodeIfPresent(Bool.self, forKey: .contextBiasingEnabled) ?? defaults.contextBiasingEnabled
+        autoLearnEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoLearnEnabled) ?? defaults.autoLearnEnabled
+        collectTrainingSamples = try c.decodeIfPresent(Bool.self, forKey: .collectTrainingSamples) ?? defaults.collectTrainingSamples
+        customASRModelPath = try c.decodeIfPresent(String.self, forKey: .customASRModelPath) ?? defaults.customASRModelPath
         polishEnabled = try c.decodeIfPresent(Bool.self, forKey: .polishEnabled) ?? defaults.polishEnabled
         polishModel = try c.decodeIfPresent(String.self, forKey: .polishModel) ?? defaults.polishModel
         streamingEnabled = try c.decodeIfPresent(Bool.self, forKey: .streamingEnabled) ?? defaults.streamingEnabled
@@ -85,12 +97,28 @@ struct AppConfig: Codable {
         TapDetector.Mode(rawValue: hotkeyMode) ?? .smart
     }
 
-    mutating func remember(text: String, raw: String) {
-        guard keepHistory, !text.isEmpty else { return }
-        history.insert(HistoryEntry(text: text, raw: raw), at: 0)
+    var effectiveCustomASRDirectory: URL? {
+        let trimmed = customASRModelPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded, isDirectory: true)
+    }
+
+    @discardableResult
+    mutating func remember(text: String, raw: String) -> HistoryEntry? {
+        guard keepHistory, !text.isEmpty else { return nil }
+        let entry = HistoryEntry(text: text, raw: raw)
+        history.insert(entry, at: 0)
         if history.count > 100 {
             history.removeLast(history.count - 100)
         }
+        save()
+        return entry
+    }
+
+    mutating func updateHistory(id: UUID, text: String) {
+        guard let idx = history.firstIndex(where: { $0.id == id }) else { return }
+        history[idx].text = text
         save()
     }
 
@@ -257,6 +285,9 @@ struct AppConfig: Codable {
     }
 
     var modelLabel: String {
+        if let customDir = effectiveCustomASRDirectory {
+            return "Custom (\(customDir.lastPathComponent))"
+        }
         guard let family = modelFamily else { return model }
         return "\(family.name) (\(modelVariant))"
     }

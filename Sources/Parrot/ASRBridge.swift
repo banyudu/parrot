@@ -18,22 +18,39 @@ final class ASRBridge {
     private var streamSession: StreamingInferenceSession?
     private var streamTask: Task<Void, Never>?
 
-    func start(model modelId: String, useHFMirror: Bool = false) {
+    func start(model modelId: String, customModelDirectory: URL? = nil, useHFMirror: Bool = false) {
         stop()
         let generation = loadGeneration
         setState(.loading)
 
-        guard let family = AppConfig.modelFamilies.first(where: { $0.hasVariant(modelId) }) else {
-            setState(.error("Unknown model: \(modelId)"))
-            return
+        let kind: AppConfig.ModelFamily.Kind
+        if customModelDirectory != nil {
+            kind = .qwen3ASR
+        } else {
+            guard let family = AppConfig.modelFamilies.first(where: { $0.hasVariant(modelId) }) else {
+                setState(.error("Unknown model: \(modelId)"))
+                return
+            }
+            kind = family.kind
         }
-        let kind = family.kind
 
         Task.detached { [weak self] in
             do {
-                let directory = try await HuggingFaceModelStore.directory(
-                    for: modelId, useHFMirror: useHFMirror
-                )
+                let directory: URL
+                if let customDir = customModelDirectory {
+                    guard HuggingFaceModelStore.isComplete(customDir, requiredFiles: ["config.json"]) else {
+                        throw NSError(
+                            domain: "ASRBridge",
+                            code: 2,
+                            userInfo: [NSLocalizedDescriptionKey: "Invalid local model directory: \(customDir.path)"]
+                        )
+                    }
+                    directory = customDir
+                } else {
+                    directory = try await HuggingFaceModelStore.directory(
+                        for: modelId, useHFMirror: useHFMirror
+                    )
+                }
                 let loaded: any STTGenerationModel = try await Self.load(kind: kind, directory: directory)
                 let qwen3 = loaded as? Qwen3ASRModel
                 // Pre-compile Metal kernels on 1s of silence so the first real dictation has no stall.
@@ -272,8 +289,8 @@ final class ASRBridge {
         }
     }
 
-    func reload(model modelId: String, useHFMirror: Bool = false) {
-        start(model: modelId, useHFMirror: useHFMirror)
+    func reload(model modelId: String, customModelDirectory: URL? = nil, useHFMirror: Bool = false) {
+        start(model: modelId, customModelDirectory: customModelDirectory, useHFMirror: useHFMirror)
     }
 
     func waitForIdle(_ done: @escaping () -> Void) {

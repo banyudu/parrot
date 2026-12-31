@@ -209,12 +209,12 @@ public enum PolishGate {
     }
 
     /// Runs the passages that need it through `model` and validates each answer with `PolishGuard`.
-    public static func tidy(_ text: String, with model: (Step, String) -> String?) -> String {
+    public static func tidy(_ text: String, vocabulary: [String] = [], with model: (Step, String) -> String?) -> String {
         passages(text).map { passage in
             let spoken = passage.spoken, isJoined = sentences(spoken).count > 1
             func ask(_ step: Step, _ body: String) -> (text: String, isCorrected: Bool)? {
                 guard let answer = model(step, body), answer != body else { return nil }
-                let verdict = PolishGuard.judge(raw: body, polished: answer)
+                let verdict = PolishGuard.judge(raw: body, polished: answer, vocabulary: vocabulary)
                 return verdict == .refused ? nil : (answer, verdict == .corrected)
             }
             var best: String?
@@ -233,13 +233,13 @@ public enum PolishGate {
     }
 
     /// Async variant of `tidy` for calling an async LLM backend.
-    public static func tidyAsync(_ text: String, with model: (Step, String) async -> String?) async -> String {
+    public static func tidyAsync(_ text: String, vocabulary: [String] = [], with model: (Step, String) async -> String?) async -> String {
         var results: [String] = []
         for passage in passages(text) {
             let spoken = passage.spoken, isJoined = sentences(spoken).count > 1
             func ask(_ step: Step, _ body: String) async -> (text: String, isCorrected: Bool)? {
                 guard let answer = await model(step, body), answer != body else { return nil }
-                let verdict = PolishGuard.judge(raw: body, polished: answer)
+                let verdict = PolishGuard.judge(raw: body, polished: answer, vocabulary: vocabulary)
                 return verdict == .refused ? nil : (answer, verdict == .corrected)
             }
             var best: String?
